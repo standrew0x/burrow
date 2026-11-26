@@ -5,9 +5,14 @@ pub mod db;
 pub mod error;
 pub mod image_ops;
 pub mod ingest;
+pub mod instagram;
 pub mod link;
+pub mod media_extractor;
+pub mod openboard;
+pub mod snapshots;
 pub mod store;
 pub mod video;
+pub mod vimeo;
 pub mod x_library;
 pub mod x_stream;
 pub mod xsync;
@@ -17,17 +22,6 @@ use store::Library;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let root = Library::default_root().expect("no local app data directory");
-    let library = Library::open(&root).expect("could not open library");
-    let state = AppState::new(library).expect("could not open database");
-    if let Ok(conn) = state.conn.lock() {
-        if let Err(error) = crate::x_library::organize_existing(&state.library, &conn) {
-            eprintln!("could not organise existing X videos: {error}");
-        }
-    }
-    let thumbs = root.join("thumbs");
-    let blobs = root.join("blobs");
-
     tauri::Builder::default()
         .register_asynchronous_uri_scheme_protocol("burrowstream", |context, request, responder| {
             let app = context.app_handle().clone();
@@ -35,17 +29,42 @@ pub fn run() {
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .setup(move |app| {
+        .setup(|app| {
             use tauri::Manager;
+
+            let root = Library::default_root().expect("no local app data directory");
+            let library = Library::open(&root)?;
+            let state = AppState::new(library)?;
+            if let Ok(conn) = state.conn.lock() {
+                if let Err(error) = crate::snapshots::organize_existing(&state.library, &conn) {
+                    eprintln!("could not organise existing video snapshots: {error}");
+                }
+                if let Err(error) = crate::x_library::organize_existing(&state.library, &conn) {
+                    eprintln!("could not organise existing X videos: {error}");
+                }
+            }
+            app.manage(state);
+
+            let thumbs = root.join("thumbs");
+            let blobs = root.join("blobs");
 
             // Prefer the ffmpeg shipped in the bundle so video import works on
             // a machine that has never heard of ffmpeg. Falls back to PATH,
             // which is what `tauri dev` and the CLI examples use.
-            if let Ok(dir) = app
-                .path()
-                .resolve("ffmpeg", tauri::path::BaseDirectory::Resource)
+            #[cfg(desktop)]
             {
-                crate::video::use_bundled_dir(dir);
+                if let Ok(dir) = app
+                    .path()
+                    .resolve("ffmpeg", tauri::path::BaseDirectory::Resource)
+                {
+                    crate::video::use_bundled_dir(dir);
+                }
+                if let Ok(dir) = app
+                    .path()
+                    .resolve("yt-dlp", tauri::path::BaseDirectory::Resource)
+                {
+                    crate::instagram::use_bundled_dir(dir);
+                }
             }
 
             // The static scope in tauri.conf.json covers $APPLOCALDATA, which is
@@ -63,15 +82,38 @@ pub fn run() {
                     eprintln!("could not grant asset access to {}: {e}", dir.display());
                 }
             }
+            // Grant registered originals individually; never entire drives.
+            {
+                let state = app.state::<AppState>();
+                let conn = state
+                    .conn
+                    .lock()
+                    .map_err(|_| "library database lock failed")?;
+                let mut statement =
+                    conn.prepare("SELECT local_path FROM assets WHERE local_path IS NOT NULL")?;
+                for path in statement.query_map([], |row| row.get::<_, String>(0))? {
+                    if let Err(error) = scope.allow_file(path?) {
+                        eprintln!("could not grant original file access: {error}");
+                    }
+                }
+            }
             Ok(())
         })
-        .manage(state)
         .invoke_handler(tauri::generate_handler![
+            commands::openboard_status,
+            commands::openboard_pair,
+            commands::openboard_boards,
+            commands::openboard_disconnect,
+            commands::openboard_send,
             commands::import_paths,
+            commands::relink_local_asset,
+            commands::open_local_source,
             commands::add_links,
             commands::download_assets,
             commands::capture_video_frame,
             commands::capture_rendered_video_frame,
+            commands::create_virtual_clip,
+            commands::render_video_clip,
             commands::x_video_qualities,
             commands::list_assets,
             commands::search_by_color,

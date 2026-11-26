@@ -40,18 +40,30 @@ export interface Asset {
   sourceUrl: string | null;
   /** The media file on the remote host; present only while linked. */
   remoteUrl: string | null;
+  /** Adaptive playback, including the original stream behind a virtual clip. */
+  adaptiveStream?: boolean;
   /** The user's own note. Null when unset — never an empty string. */
   note: string | null;
   /** Source creation time; for X this is a UTC ISO timestamp. */
   postedAt: string | null;
   /** Opaque X timeline position. Sortable as saved order, not an exact date. */
   xBookmarkSortIndex: string | null;
+  /** Original linked video used by a non-destructive virtual clip. */
+  clipSourceAssetId: number | null;
+  /** Source-video range used by a virtual clip, in milliseconds. */
+  clipStartMs: number | null;
+  clipEndMs: number | null;
+  /** X quality selected when this virtual clip was created. */
+  clipQualityUrl: string | null;
   importedAt: number;
   swatches: Swatch[];
   /** Absolute path; run through convertFileSrc before use in an <img>. */
   thumbPath: string;
   /** Absolute path to the stored original. Meaningless while linked. */
   blobPath: string;
+  /** Original retained outside Burrow; its file is never deleted by the app. */
+  localPath: string | null;
+  sourceAvailable: boolean;
 }
 
 export interface DownloadReport {
@@ -67,6 +79,11 @@ export interface VideoSnapshot {
   asset: Asset;
   duplicate: boolean;
   capturedAtMs: number;
+}
+
+/** A linked-video range saved without downloading or duplicating the video. */
+export interface ClipResult {
+  asset: Asset;
 }
 
 /** One of X's actual MP4 encodes for a linked video. */

@@ -9,6 +9,59 @@ use crate::error::{Error, Result};
 use crate::ingest::{self, AssetRow, AssetState, ColorMatch, ImportReport, MediaKind};
 use crate::store::Library;
 
+#[tauri::command]
+pub async fn openboard_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<crate::openboard::Status> {
+    let root = state.library.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || crate::openboard::status(&root))
+        .await
+        .map_err(|_| Error::Media("Openboard connection check stopped.".into()))?
+}
+#[tauri::command]
+pub async fn openboard_pair(
+    state: tauri::State<'_, AppState>,
+    code: String,
+    port: u16,
+) -> Result<crate::openboard::Status> {
+    let root = state.library.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || crate::openboard::pair(&root, &code, port))
+        .await
+        .map_err(|_| Error::Media("Openboard pairing stopped.".into()))?
+}
+#[tauri::command]
+pub async fn openboard_boards(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<crate::openboard::Board>> {
+    let root = state.library.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || crate::openboard::boards(&root))
+        .await
+        .map_err(|_| Error::Media("Openboard board lookup stopped.".into()))?
+}
+#[tauri::command]
+pub async fn openboard_disconnect(state: tauri::State<'_, AppState>) -> Result<()> {
+    let root = state.library.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || crate::openboard::disconnect(&root))
+        .await
+        .map_err(|_| Error::Media("Openboard disconnect stopped.".into()))?
+}
+#[tauri::command]
+pub async fn openboard_send(
+    state: tauri::State<'_, AppState>,
+    asset_ids: Vec<i64>,
+    board_id: String,
+    copy: bool,
+) -> Result<crate::openboard::SendReport> {
+    let root = state.library.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::openboard::send(&root, asset_ids, &board_id, copy)
+    })
+    .await
+    .map_err(|_| {
+        Error::Media("Sending to Openboard stopped. Check the board before retrying.".into())
+    })?
+}
+
 /// Default OkLab radius for colour search.
 ///
 /// Tuned against a 24-image library of architectural photos, which is close to
@@ -35,6 +88,12 @@ pub struct VideoSnapshot {
     pub asset: AssetRow,
     pub duplicate: bool,
     pub captured_at_ms: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipResult {
+    pub asset: AssetRow,
 }
 
 fn safe_snapshot_stem(original_name: Option<&str>) -> String {
@@ -64,19 +123,248 @@ fn safe_snapshot_stem(original_name: Option<&str>) -> String {
 }
 
 fn snapshot_name(original_name: Option<&str>, position_ms: i64) -> String {
-    let total_ms = position_ms.max(0);
-    let hours = total_ms / 3_600_000;
-    let minutes = (total_ms / 60_000) % 60;
-    let seconds = (total_ms / 1_000) % 60;
-    let millis = total_ms % 1_000;
+    crate::snapshots::filename(original_name, position_ms)
+}
+
+fn clip_time(position_ms: i64) -> String {
+    let total_seconds = position_ms.max(0) / 1_000;
+    let hours = total_seconds / 3_600;
+    let minutes = (total_seconds / 60) % 60;
+    let seconds = total_seconds % 60;
+    if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+fn virtual_clip_name(source: &AssetRow, name: Option<&str>, start_ms: i64, end_ms: i64) -> String {
+    let supplied = name.unwrap_or_default().trim();
+    if !supplied.is_empty() {
+        return supplied.chars().take(160).collect();
+    }
+    let base = source
+        .original_name
+        .as_deref()
+        .unwrap_or("Video")
+        .trim_end_matches(".mp4");
     format!(
-        "{} - {:02}-{:02}-{:02}.{:03}.png",
-        safe_snapshot_stem(original_name),
-        hours,
-        minutes,
-        seconds,
-        millis
+        "{} · clip {}–{}",
+        base,
+        clip_time(start_ms),
+        clip_time(end_ms)
     )
+    .chars()
+    .take(160)
+    .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_virtual_clip_record(
+    library: &Library,
+    conn: &mut Connection,
+    asset_id: i64,
+    start_ms: i64,
+    end_ms: i64,
+    name: Option<&str>,
+    board_id: Option<i64>,
+    quality_url: Option<&str>,
+) -> Result<ClipResult> {
+    let source = ingest::asset_by_id(library, conn, asset_id)?
+        .ok_or_else(|| Error::Media("that video is no longer in the library".to_string()))?;
+    if source.kind != MediaKind::Video || source.state != AssetState::Linked {
+        return Err(Error::Media(
+            "virtual clips can only be made from linked videos".to_string(),
+        ));
+    }
+    if source.clip_source_asset_id.is_some() {
+        return Err(Error::Media(
+            "open the original video to make another virtual clip".to_string(),
+        ));
+    }
+    let is_instagram = source
+        .source_url
+        .as_deref()
+        .and_then(|page| reqwest::Url::parse(page).ok())
+        .is_some_and(|url| crate::instagram::canonical_url(&url).is_ok());
+    let is_vimeo = source
+        .source_url
+        .as_deref()
+        .and_then(|page| reqwest::Url::parse(page).ok())
+        .is_some_and(|url| crate::vimeo::canonical_url(&url).is_ok());
+    let streamable = source.remote_url.as_deref().is_some_and(|url| {
+        crate::xsync::is_x_media(url)
+            || (is_instagram && crate::instagram::is_media_url(url))
+            || (is_vimeo && crate::vimeo::is_media_url(url))
+    });
+    if !streamable {
+        return Err(Error::Media(
+            "virtual clips currently require a streamable X, Instagram or Vimeo video".to_string(),
+        ));
+    }
+    if start_ms < 0 || end_ms <= start_ms || end_ms - start_ms < 10 {
+        return Err(Error::Media(
+            "choose an end point after the start point".to_string(),
+        ));
+    }
+    if source
+        .duration_ms
+        .is_some_and(|duration| end_ms > duration + 50)
+    {
+        return Err(Error::Media(
+            "the clip end is past the end of the source video".to_string(),
+        ));
+    }
+    if quality_url.is_some_and(|url| is_instagram || is_vimeo || !crate::xsync::is_x_media(url)) {
+        return Err(Error::Media(
+            "the selected video quality is not hosted by X".to_string(),
+        ));
+    }
+
+    let imported_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_micros() as i64)
+        .unwrap_or(0);
+    let nonce = format!("virtual-clip:{asset_id}:{start_ms}:{end_ms}:{imported_at}");
+    let hash = blake3::hash(nonce.as_bytes()).to_hex().to_string();
+    let clip_name = virtual_clip_name(&source, name, start_ms, end_ms);
+    let source_thumb = library.thumb_path(&source.hash);
+    let thumb_bytes =
+        std::fs::read(&source_thumb).map_err(|error| Error::io(&source_thumb, error))?;
+    let clip_thumb = library.thumb_path(&hash);
+    let wrote_thumb = library.write_if_absent(&clip_thumb, &thumb_bytes)?;
+
+    let result = (|| -> Result<i64> {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO assets
+                (hash, kind, duration_ms, ext, mime, width, height, bytes,
+                 original_name, source_url, imported_at, state, remote_url,
+                 content_hash, posted_at, x_bookmark_sort_index,
+                 video_variants_json, clip_source_asset_id, clip_start_ms,
+                 clip_end_ms, clip_quality_url)
+             VALUES (?1, 'video', ?2, ?3, ?4, ?5, ?6, 0,
+                     ?7, ?8, ?9, 'linked', NULL, NULL, ?10, NULL,
+                     NULL, ?11, ?12, ?13, ?14)",
+            rusqlite::params![
+                hash,
+                end_ms - start_ms,
+                source.ext,
+                source.mime,
+                source.width,
+                source.height,
+                clip_name,
+                source.source_url,
+                imported_at,
+                source.posted_at,
+                source.id,
+                start_ms,
+                end_ms,
+                quality_url,
+            ],
+        )?;
+        let clip_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO swatches (asset_id, ordinal, weight, l, a, b, hex)
+             SELECT ?1, ordinal, weight, l, a, b, hex
+               FROM swatches WHERE asset_id = ?2",
+            rusqlite::params![clip_id, source.id],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO board_items (board_id, asset_id, added_at)
+             SELECT board_id, ?1, ?2 FROM board_items WHERE asset_id = ?3",
+            rusqlite::params![clip_id, imported_at / 1_000_000, source.id],
+        )?;
+        if let Some(board_id) = board_id {
+            tx.execute(
+                "INSERT OR IGNORE INTO board_items (board_id, asset_id, added_at)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![board_id, clip_id, imported_at / 1_000_000],
+            )?;
+        }
+        tx.commit()?;
+        Ok(clip_id)
+    })();
+
+    let clip_id = match result {
+        Ok(id) => id,
+        Err(error) => {
+            if wrote_thumb {
+                let _ = std::fs::remove_file(&clip_thumb);
+            }
+            return Err(error);
+        }
+    };
+    let asset = ingest::asset_by_id(library, conn, clip_id)?
+        .ok_or_else(|| Error::Media("the virtual clip could not be found".to_string()))?;
+    Ok(ClipResult { asset })
+}
+
+fn render_local_clip_record(
+    library_root: PathBuf,
+    source: AssetRow,
+    start_ms: i64,
+    end_ms: i64,
+    name: Option<String>,
+    board_id: Option<i64>,
+    precise: bool,
+) -> Result<ClipResult> {
+    let clip_name = virtual_clip_name(&source, name.as_deref(), start_ms, end_ms);
+    let output_name = format!("{}.mp4", safe_snapshot_stem(Some(&clip_name)));
+    let output_path = snapshot_temp_path(&output_name)?;
+    let cleanup_dir = output_path.parent().map(PathBuf::from);
+    let result = (|| {
+        crate::video::render_clip(
+            std::path::Path::new(&source.blob_path),
+            &output_path,
+            start_ms,
+            end_ms,
+            precise,
+        )?;
+        let library = Library::open(&library_root)?;
+        let digest = crate::store::hash_file(&output_path)?;
+        let mut conn = crate::db::open(&library.db_path())?;
+        let report =
+            ingest::import_owned_paths(&library, &mut conn, std::slice::from_ref(&output_path))?;
+        if let Some(failure) = report.failed.first() {
+            return Err(Error::Media(failure.reason.clone()));
+        }
+        let clip_id = if let Some(asset) = report.imported.first() {
+            asset.id
+        } else {
+            conn.query_row(
+                "SELECT id FROM assets WHERE hash = ?1 OR content_hash = ?1 LIMIT 1",
+                [&digest],
+                |row| row.get(0),
+            )?
+        };
+
+        let mut board_ids = {
+            let mut statement =
+                conn.prepare("SELECT board_id FROM board_items WHERE asset_id = ?1")?;
+            let ids = statement
+                .query_map([source.id], |row| row.get::<_, i64>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            ids
+        };
+        if let Some(id) = board_id {
+            board_ids.push(id);
+        }
+        board_ids.sort_unstable();
+        board_ids.dedup();
+        for id in board_ids {
+            crate::boards::add_to_board(&mut conn, id, &[clip_id])?;
+        }
+        let asset = ingest::asset_by_id(&library, &conn, clip_id)?
+            .ok_or_else(|| Error::Media("the rendered clip could not be found".to_string()))?;
+        Ok(ClipResult { asset })
+    })();
+
+    let _ = std::fs::remove_file(&output_path);
+    if let Some(directory) = cleanup_dir {
+        let _ = std::fs::remove_dir(directory);
+    }
+    result
 }
 
 fn snapshot_temp_path(name: &str) -> Result<PathBuf> {
@@ -135,6 +423,15 @@ fn finish_video_snapshot(
             crate::boards::add_to_board(&mut conn, id, &[asset_id])?;
         }
 
+        let source_name: Option<String> = conn.query_row(
+            "SELECT original_name FROM assets WHERE id=?1",
+            [source_asset_id],
+            |row| row.get(0),
+        )?;
+        let stem = crate::snapshots::safe_stem(source_name.as_deref());
+        crate::snapshots::record(&library, &conn, asset_id, Some(source_asset_id), &stem, position_ms)
+            .map_err(|error| Error::Media(format!("The snapshot is saved in Burrow, but its Screenshots file could not be created: {error}")))?;
+
         let asset = ingest::asset_by_id(&library, &conn, asset_id)?
             .ok_or_else(|| Error::Media("the captured frame could not be found".to_string()))?;
         Ok(VideoSnapshot {
@@ -162,10 +459,64 @@ impl AppState {
 }
 
 #[tauri::command]
-pub fn import_paths(state: tauri::State<'_, AppState>, paths: Vec<String>) -> Result<ImportReport> {
+pub fn import_paths(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<ImportReport> {
     let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     let mut conn = state.conn.lock().map_err(|_| Error::Poisoned)?;
-    ingest::import_paths(&state.library, &mut conn, &paths)
+    let report = ingest::import_paths(&state.library, &mut conn, &paths)?;
+    for asset in &report.imported {
+        allow_original_file(&app, asset)?;
+    }
+    Ok(report)
+}
+
+pub(crate) fn allow_original_file(app: &tauri::AppHandle, asset: &AssetRow) -> Result<()> {
+    use tauri::Manager;
+    if let Some(path) = &asset.local_path {
+        app.asset_protocol_scope()
+            .allow_file(path)
+            .map_err(|e| Error::Media(format!("Could not access the original file: {e}")))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn relink_local_asset(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    asset_id: i64,
+    path: String,
+) -> Result<AssetRow> {
+    let conn = state.conn.lock().map_err(|_| Error::Poisoned)?;
+    let asset = ingest::relink_local_asset(&state.library, &conn, asset_id, &PathBuf::from(path))?;
+    allow_original_file(&app, &asset)?;
+    Ok(asset)
+}
+
+#[tauri::command]
+pub fn open_local_source(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    asset_id: i64,
+) -> Result<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let conn = state.conn.lock().map_err(|_| Error::Poisoned)?;
+    let asset = ingest::asset_by_id(&state.library, &conn, asset_id)?
+        .ok_or_else(|| Error::Media("That item is no longer in the library.".into()))?;
+    let path = asset
+        .local_path
+        .ok_or_else(|| Error::Media("This item has no external original.".into()))?;
+    if !PathBuf::from(&path).is_file() {
+        return Err(Error::Media(
+            "The original file is unavailable. Connect its drive or locate the file.".into(),
+        ));
+    }
+    app.opener()
+        .open_path(path, None::<String>)
+        .map_err(|e| Error::Media(e.to_string()))
 }
 
 #[tauri::command]
@@ -617,7 +968,7 @@ pub async fn sync_from_x(
                 downloaded.iter().map(|d| d.path.clone()).collect();
             let mut report = {
                 let mut conn = state.conn.lock().map_err(|_| Error::Poisoned)?;
-                ingest::import_paths(&state.library, &mut conn, &files)?
+                ingest::import_owned_paths(&state.library, &mut conn, &files)?
             };
 
             // Record where each one came from, so a tile can lead back to the
@@ -819,12 +1170,42 @@ pub async fn download_assets(
             .ok()
             .and_then(|session| crate::xsync::XClient::new(session).ok());
         let progress_app = app.clone();
+        // Keep the human post URL alongside expiring Instagram CDN URLs. No
+        // database lock is held while the extractor or download is running.
+        let mut instagram_sources = std::collections::HashMap::new();
+        let mut vimeo_sources = std::collections::HashMap::new();
+        for id in &asset_ids {
+            if let Some(asset) = ingest::asset_by_id(&library, &conn, *id)? {
+                if let (Some(page), Some(remote)) = (asset.source_url, asset.remote_url) {
+                    if reqwest::Url::parse(&page)
+                        .ok()
+                        .is_some_and(|url| crate::vimeo::is_page(&url))
+                    {
+                        vimeo_sources.insert(remote, page);
+                        continue;
+                    }
+                    if reqwest::Url::parse(&page)
+                        .ok()
+                        .is_some_and(|url| crate::instagram::canonical_url(&url).is_ok())
+                    {
+                        instagram_sources.insert(remote, page);
+                    }
+                }
+            }
+        }
+
         let report = ingest::download_assets(
             &library,
             &mut conn,
             &asset_ids,
             |url, dest| match (&x, crate::xsync::is_x_media(url)) {
                 (Some(client), true) => client.stream_to(url, dest),
+                _ if instagram_sources.contains_key(url) => {
+                    crate::instagram::download_to(&instagram_sources[url], url, dest)
+                }
+                _ if vimeo_sources.contains_key(url) => {
+                    crate::vimeo::download_to(&vimeo_sources[url], url, dest)
+                }
                 _ => crate::link::download_to(url, dest),
             },
             |id, done, total| {
@@ -848,6 +1229,7 @@ pub async fn download_assets(
 /// board currently being viewed when one was supplied.
 #[tauri::command]
 pub async fn capture_video_frame(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     asset_id: i64,
     position_ms: i64,
@@ -881,6 +1263,7 @@ pub async fn capture_video_frame(
     let video_path = PathBuf::from(&source.blob_path);
 
     let capture_path = {
+        let _ = app;
         tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf> {
             let png = crate::video::extract_frame_at(&video_path, captured_at_ms)?;
             let output_path = snapshot_temp_path(&capture_name)?;
@@ -963,6 +1346,84 @@ pub async fn capture_rendered_video_frame(
     .map_err(|error| Error::Media(format!("snapshot import stopped unexpectedly: {error}")))?
 }
 
+/// Saves a non-destructive in/out range for a linked X or Instagram video.
+///
+/// Only the source thumbnail and timing metadata are stored. Playback keeps
+/// using the source asset through Burrow's bounded range proxy, so creating a
+/// clip neither downloads nor duplicates the original video.
+#[tauri::command]
+pub fn create_virtual_clip(
+    state: tauri::State<'_, AppState>,
+    asset_id: i64,
+    start_ms: i64,
+    end_ms: i64,
+    name: Option<String>,
+    board_id: Option<i64>,
+    quality_url: Option<String>,
+) -> Result<ClipResult> {
+    let mut conn = state.conn.lock().map_err(|_| Error::Poisoned)?;
+    create_virtual_clip_record(
+        &state.library,
+        &mut conn,
+        asset_id,
+        start_ms,
+        end_ms,
+        name.as_deref(),
+        board_id,
+        quality_url.as_deref(),
+    )
+}
+
+/// Renders a standalone MP4 from a local video's in/out range.
+#[tauri::command]
+pub async fn render_video_clip(
+    state: tauri::State<'_, AppState>,
+    asset_id: i64,
+    start_ms: i64,
+    end_ms: i64,
+    name: Option<String>,
+    board_id: Option<i64>,
+    precise: bool,
+) -> Result<ClipResult> {
+    let source = {
+        let conn = state.conn.lock().map_err(|_| Error::Poisoned)?;
+        ingest::asset_by_id(&state.library, &conn, asset_id)?
+            .ok_or_else(|| Error::Media("that video is no longer in the library".to_string()))?
+    };
+    if source.kind != MediaKind::Video || source.state != AssetState::Local {
+        return Err(Error::Media(
+            "downloaded clips can only be rendered from local videos".to_string(),
+        ));
+    }
+    if start_ms < 0 || end_ms <= start_ms || end_ms - start_ms < 10 {
+        return Err(Error::Media(
+            "choose an end point after the start point".to_string(),
+        ));
+    }
+    if source
+        .duration_ms
+        .is_some_and(|duration| end_ms > duration + 50)
+    {
+        return Err(Error::Media(
+            "the clip end is past the end of the source video".to_string(),
+        ));
+    }
+    let library_root = state.library.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        render_local_clip_record(
+            library_root,
+            source,
+            start_ms,
+            end_ms,
+            name,
+            board_id,
+            precise,
+        )
+    })
+    .await
+    .map_err(|error| Error::Media(format!("clip worker stopped unexpectedly: {error}")))?
+}
+
 /// Available MP4 encodes for a linked X video, best quality first.
 #[tauri::command]
 pub async fn x_video_qualities(
@@ -972,8 +1433,12 @@ pub async fn x_video_qualities(
     let (source_url, remote_url, stored_variants) = {
         let conn = state.conn.lock().map_err(|_| Error::Poisoned)?;
         conn.query_row(
-            "SELECT source_url, remote_url, video_variants_json FROM assets
-              WHERE id = ?1 AND state = 'linked' AND kind = 'video'",
+            "SELECT COALESCE(a.source_url, source.source_url),
+                    COALESCE(a.remote_url, source.remote_url),
+                    COALESCE(a.video_variants_json, source.video_variants_json)
+               FROM assets a
+               LEFT JOIN assets source ON source.id = a.clip_source_asset_id
+              WHERE a.id = ?1 AND a.state = 'linked' AND a.kind = 'video'",
             [asset_id],
             |row| {
                 Ok((
@@ -1182,6 +1647,17 @@ mod tests {
         let board_assets =
             crate::boards::list_board_assets(&library, &conn, board.id, 10, 0).unwrap();
         assert!(board_assets.iter().any(|asset| asset.id == saved.asset.id));
+        assert!(crate::snapshots::root(&library)
+            .join("clip - 00-00-01.234.png")
+            .is_file());
+        let provenance: (i64, i64) = conn
+            .query_row(
+                "SELECT source_asset_id, position_ms FROM video_snapshots WHERE asset_id=?1",
+                [saved.asset.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(provenance, (source_id, 1234));
         drop(conn);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1224,6 +1700,159 @@ mod tests {
         assert_eq!(saved.asset.kind, MediaKind::Image);
         assert_eq!(saved.asset.state, AssetState::Local);
         assert!(PathBuf::from(&saved.asset.blob_path).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_virtual_clip_stores_only_a_range_and_inherits_the_source_board() {
+        let root = std::env::temp_dir().join(format!(
+            "burrow-virtual-clip-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let library = Library::open(&root).unwrap();
+        let mut conn = crate::db::open(&library.db_path()).unwrap();
+        let source_hash = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        conn.execute(
+            "INSERT INTO assets
+                (hash, kind, duration_ms, ext, mime, width, height, bytes,
+                 original_name, imported_at, state, remote_url, source_url)
+             VALUES (?1, 'video', 10000, 'mp4', 'video/mp4', 1280, 720, 0,
+                     'source.mp4', 1, 'linked', ?2, ?3)",
+            rusqlite::params![
+                source_hash,
+                "https://video.twimg.com/example/source.mp4",
+                "https://x.com/example/status/456"
+            ],
+        )
+        .unwrap();
+        let source_id = conn.last_insert_rowid();
+        library
+            .write_if_absent(&library.thumb_path(source_hash), b"poster")
+            .unwrap();
+        let board = crate::boards::create_board(&conn, "Cuts").unwrap();
+        crate::boards::add_to_board(&mut conn, board.id, &[source_id]).unwrap();
+
+        let created = create_virtual_clip_record(
+            &library,
+            &mut conn,
+            source_id,
+            1_250,
+            4_750,
+            Some("Opening beat"),
+            None,
+            Some("https://video.twimg.com/example/720p.mp4"),
+        )
+        .expect("create virtual clip");
+        assert_eq!(created.asset.state, AssetState::Linked);
+        assert_eq!(created.asset.duration_ms, Some(3_500));
+        assert_eq!(created.asset.clip_source_asset_id, Some(source_id));
+        assert_eq!(created.asset.clip_start_ms, Some(1_250));
+        assert_eq!(created.asset.clip_end_ms, Some(4_750));
+        assert_eq!(created.asset.remote_url, None);
+        assert_eq!(created.asset.bytes, 0);
+        assert!(PathBuf::from(&created.asset.thumb_path).is_file());
+        let board_assets =
+            crate::boards::list_board_assets(&library, &conn, board.id, 10, 0).unwrap();
+        assert!(board_assets
+            .iter()
+            .any(|asset| asset.id == created.asset.id));
+
+        let deleted = ingest::delete_assets(&library, &mut conn, &[created.asset.id]).unwrap();
+        assert_eq!(deleted.deleted, 1);
+        assert_eq!(
+            deleted.dismissed, 0,
+            "deleting a clip must not dismiss its source"
+        );
+        assert!(ingest::asset_by_id(&library, &conn, source_id)
+            .unwrap()
+            .is_some());
+
+        // Vimeo clips resolve their source's adaptive format without storing
+        // another independent expiring media URL on the clip.
+        conn.execute(
+            "UPDATE assets SET source_url='https://vimeo.com/769881316',
+            remote_url='https://skyfire.vimeocdn.com/master.m3u8' WHERE id=?1",
+            [source_id],
+        )
+        .unwrap();
+        let vimeo = create_virtual_clip_record(
+            &library,
+            &mut conn,
+            source_id,
+            0,
+            10_000,
+            Some("Vimeo full range"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(vimeo.asset.adaptive_stream);
+        assert!(vimeo.asset.remote_url.is_none());
+        assert!(
+            crate::boards::list_board_assets(&library, &conn, board.id, 10, 0)
+                .unwrap()
+                .iter()
+                .any(|a| a.id == vimeo.asset.id && a.adaptive_stream)
+        );
+        assert!(create_virtual_clip_record(
+            &library,
+            &mut conn,
+            source_id,
+            0,
+            1000,
+            None,
+            None,
+            Some("https://video.twimg.com/override.mp4")
+        )
+        .is_err());
+        ingest::delete_assets(&library, &mut conn, &[vimeo.asset.id]).unwrap();
+
+        // Instagram uses the same virtual-range workflow and board inheritance,
+        // but never accepts an arbitrary quality URL through the command.
+        conn.execute(
+            "UPDATE assets SET source_url='https://www.instagram.com/reel/abc/',
+                      remote_url='https://video.fbcdn.net/source.mp4' WHERE id=?1",
+            [source_id],
+        )
+        .unwrap();
+        assert!(create_virtual_clip_record(
+            &library,
+            &mut conn,
+            source_id,
+            0,
+            1000,
+            None,
+            None,
+            Some("https://video.twimg.com/override.mp4")
+        )
+        .is_err());
+        let second = create_virtual_clip_record(
+            &library,
+            &mut conn,
+            source_id,
+            5_000,
+            8_000,
+            Some("Closing beat"),
+            None,
+            None,
+        )
+        .expect("create second virtual clip");
+        let second_thumb = PathBuf::from(&second.asset.thumb_path);
+        let deleted_source = ingest::delete_assets(&library, &mut conn, &[source_id]).unwrap();
+        assert_eq!(
+            deleted_source.deleted, 2,
+            "source and dependent clip should be deleted"
+        );
+        assert_eq!(deleted_source.dismissed, 1);
+        assert!(ingest::asset_by_id(&library, &conn, second.asset.id)
+            .unwrap()
+            .is_none());
+        assert!(
+            !second_thumb.exists(),
+            "dependent clip thumbnail should be removed"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

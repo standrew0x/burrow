@@ -2,7 +2,7 @@
 //!
 //! Uses X's internal GraphQL API with the user's session cookies -- the same
 //! route the web client takes. There is no supported API for this on the free
-//! tier, and the endpoint ids are not stable: they live inside a webpack chunk
+//! tier, and the endpoint ids are not stable: they live inside frontend modules
 //! whose name and hash change with every X deploy, so they are rediscovered at
 //! run time rather than pinned.
 //!
@@ -19,6 +19,8 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::store::Library;
+
+mod discovery;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                   (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36";
@@ -167,6 +169,9 @@ pub struct XClient {
 pub struct QuerySpec {
     pub query_id: String,
     pub feature_switches: Vec<String>,
+    /// Set for the new ESM/Relay frontend; old Webpack operations keep their name.
+    pub operation_name: Option<String>,
+    pub relay_variables: Vec<String>,
 }
 
 impl XClient {
@@ -195,14 +200,18 @@ impl XClient {
         if let Ok(v) = HeaderValue::from_str(&self.session.ct0) {
             h.insert("x-csrf-token", v);
         }
-        let cookie = format!(
-            "auth_token={}; ct0={}",
-            self.session.auth_token, self.session.ct0
-        );
+        let cookie = self.session_cookie();
         if let Ok(v) = HeaderValue::from_str(&cookie) {
             h.insert("cookie", v);
         }
         h
+    }
+
+    fn session_cookie(&self) -> String {
+        format!(
+            "auth_token={}; ct0={}",
+            self.session.auth_token, self.session.ct0
+        )
     }
 
     /// Rediscovers GraphQL query ids from the live web bundle.
@@ -210,9 +219,27 @@ impl XClient {
         let html = self
             .http
             .get("https://x.com/i/bookmarks")
+            // X now redirects anonymous bookmark requests to its separate
+            // logged-out site, which has no bookmark operation manifest. Use
+            // the session cookies here; API bearer headers make this HTML
+            // route return 401 even when the cookies are valid.
+            .header(reqwest::header::COOKIE, self.session_cookie())
             .send()
-            .and_then(|r| r.text())
             .map_err(|e| XError::Http(e.to_string()))?;
+        if matches!(html.status().as_u16(), 401 | 403)
+            || html.url().path().starts_with("/i/jf/onboarding")
+            || html.url().path().starts_with("/i/flow/login")
+        {
+            return Err(XError::Auth);
+        }
+        let html = html
+            .error_for_status()
+            .and_then(|response| response.text())
+            .map_err(|error| XError::Http(error.to_string()))?;
+
+        if let Some(entry) = discovery::entry_module(&html) {
+            return discovery::discover(entry, operations);
+        }
 
         // The leading identifier is minified and changes between builds -- it
         // was `g`, it is now `p` -- so it must not be hardcoded.
@@ -387,6 +414,8 @@ impl XClient {
         Some(QuerySpec {
             query_id: query[1].to_string(),
             feature_switches,
+            operation_name: None,
+            relay_variables: Vec::new(),
         })
     }
 
@@ -394,7 +423,7 @@ impl XClient {
         &self,
         spec: &QuerySpec,
         op_name: &str,
-        variables: Value,
+        mut variables: Value,
     ) -> std::result::Result<Value, XError> {
         // Every switch defaults to true. X returns HTTP 200 with an `errors`
         // array when a flag is missing, so the set has to be complete.
@@ -404,8 +433,25 @@ impl XClient {
             .map(|s| (s.clone(), Value::Bool(true)))
             .collect();
 
+        let op_name = spec.operation_name.as_deref().unwrap_or(op_name);
+        for variable in &spec.relay_variables {
+            variables[variable] = Value::Bool(true);
+        }
+        if op_name == "bookmarkCollectionQuery" {
+            if let Some(id) = variables
+                .as_object_mut()
+                .and_then(|v| v.remove("bookmark_collection_id"))
+            {
+                variables["bookmarkCollectionId"] = id;
+            }
+        }
+        let endpoint = if spec.operation_name.is_some() {
+            "https://api.x.com/graphql"
+        } else {
+            "https://x.com/i/api/graphql"
+        };
         let url = format!(
-            "https://x.com/i/api/graphql/{}/{}?variables={}&features={}",
+            "{endpoint}/{}/{}?variables={}&features={}",
             spec.query_id,
             op_name,
             urlencoding::encode(&variables.to_string()),
@@ -461,6 +507,9 @@ impl XClient {
         let data = self.graphql(spec, "BookmarkFoldersSlice", serde_json::json!({}))?;
         let items = data
             .pointer("/viewer/user_results/result/bookmark_collections_slice/items")
+            .or_else(|| {
+                data.pointer("/viewer_v2/user_results/result/bookmark_collections_slice/items")
+            })
             .and_then(|v| v.as_array())
             .ok_or_else(|| XError::Parse("bookmark_collections_slice missing".into()))?;
         Ok(items
@@ -523,6 +572,11 @@ impl XClient {
             }
 
             let data = self.graphql(spec, op_name, vars)?;
+            if timeline_instructions(&data).is_none() {
+                return Err(XError::Parse(format!(
+                    "{op_name}: bookmark timeline instructions missing"
+                )));
+            }
             let (tweets, next) = extract_tweets_and_cursor(&data);
             posts_scanned += tweets.len();
 
@@ -1309,16 +1363,45 @@ fn parse_created_at(created_at: &str) -> Option<String> {
     Some(format!("{year:04}-{month:02}-{day:02}T{time}Z"))
 }
 
+/// Gregorian civil date from Unix milliseconds, retaining second precision.
+/// The Relay API moved creation time out of `legacy` and into `details`.
+fn date_from_millis(millis: i64) -> Option<String> {
+    if !(0..=253_402_300_799_999).contains(&millis) {
+        return None;
+    }
+    let seconds = millis / 1000;
+    let days = seconds / 86_400 + 719_468;
+    let era = days / 146_097;
+    let doe = days - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    let time = seconds % 86_400;
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        time / 3600,
+        time / 60 % 60,
+        time % 60
+    ))
+}
+
+fn timeline_instructions(data: &Value) -> Option<&Vec<Value>> {
+    data.pointer("/bookmark_collection_timeline/timeline/instructions")
+        .or_else(|| data.pointer("/bookmark_timeline_v2/timeline/instructions"))
+        .or_else(|| data.pointer("/bookmark_timeline/timeline/instructions"))
+        .and_then(Value::as_array)
+}
+
 fn extract_tweets_and_cursor(data: &Value) -> (Vec<Value>, Option<String>) {
     let mut tweets = Vec::new();
     let mut cursor = None;
 
     // Folder timelines and the all-bookmarks timeline use different roots.
-    let instructions = data
-        .pointer("/bookmark_collection_timeline/timeline/instructions")
-        .or_else(|| data.pointer("/bookmark_timeline_v2/timeline/instructions"))
-        .or_else(|| data.pointer("/bookmark_timeline/timeline/instructions"))
-        .and_then(|v| v.as_array());
+    let instructions = timeline_instructions(data);
     let Some(instructions) = instructions else {
         return (tweets, cursor);
     };
@@ -1338,10 +1421,14 @@ fn extract_tweets_and_cursor(data: &Value) -> (Vec<Value>, Option<String>) {
                 .unwrap_or("");
 
             if etype.contains("TimelineItem") {
-                if let Some(result) = content.pointer("/itemContent/tweet_results/result") {
+                if let Some(result) = content
+                    .pointer("/itemContent/tweet_results/result")
+                    .or_else(|| content.pointer("/content/tweet_results/result"))
+                {
                     let mut result = result.clone();
                     let sort_index = entry
                         .get("sortIndex")
+                        .or_else(|| entry.get("sort_index"))
                         .or_else(|| content.get("sortIndex"))
                         .and_then(|v| v.as_str());
                     if let (Some(object), Some(sort_index)) = (result.as_object_mut(), sort_index) {
@@ -1353,7 +1440,11 @@ fn extract_tweets_and_cursor(data: &Value) -> (Vec<Value>, Option<String>) {
                     tweets.push(result);
                 }
             } else if etype.contains("Cursor")
-                && content.get("cursorType").and_then(|v| v.as_str()) == Some("Bottom")
+                && content
+                    .get("cursorType")
+                    .or_else(|| content.get("cursor_type"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("bottom"))
             {
                 cursor = content
                     .get("value")
@@ -1376,9 +1467,7 @@ fn media_from_tweet(result: &Value) -> Vec<BookmarkMedia> {
         .map(str::to_string);
     // Quoted/retweeted posts nest the real tweet one level down.
     let tweet = result.get("tweet").unwrap_or(result);
-    let Some(legacy) = tweet.get("legacy") else {
-        return Vec::new();
-    };
+    let legacy = tweet.get("legacy").unwrap_or(tweet);
     let Some(tweet_id) = legacy
         .get("id_str")
         .and_then(|v| v.as_str())
@@ -1398,19 +1487,27 @@ fn media_from_tweet(result: &Value) -> Vec<BookmarkMedia> {
         .get("created_at")
         .and_then(|v| v.as_str())
         .and_then(parse_created_at)
+        .or_else(|| {
+            tweet
+                .pointer("/details/created_at_ms")
+                .and_then(Value::as_i64)
+                .and_then(date_from_millis)
+        })
         .unwrap_or_default();
 
     let text = legacy
         .get("full_text")
         .or_else(|| legacy.get("text"))
+        .or_else(|| tweet.pointer("/details/full_text"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
 
     // extended_entities carries video and the full photo set; entities alone
     // often carries neither.
-    let Some(media) = legacy
-        .pointer("/extended_entities/media")
+    let Some(media) = tweet
+        .get("media_entities2")
+        .or_else(|| legacy.pointer("/extended_entities/media"))
         .or_else(|| legacy.pointer("/entities/media"))
         .and_then(|v| v.as_array())
     else {
@@ -1523,6 +1620,35 @@ fn mp4_qualities(media: &Value) -> Vec<XVideoQuality> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_timeline_extracts_media_dates_order_and_pagination() {
+        let data = serde_json::json!({"bookmark_timeline_v2":{"timeline":{"instructions":[{"entries":[
+            {"entry_id":"tweet-123","sort_index":"1234567890123456789","content":{
+                "__typename":"TimelineTimelineItem","content":{"tweet_results":{"result":{
+                    "rest_id":"123","details":{"created_at_ms":1709208000000i64,"full_text":"A modern post"},
+                    "core":{"user_results":{"result":{"core":{"screen_name":"example"}}}},
+                    "media_entities2":[{"type":"video","media_url_https":"https://pbs.twimg.com/poster.jpg",
+                        "video_info":{"variants":[{"content_type":"video/mp4","url":"https://video.twimg.com/vid/1280x720/clip.mp4"}]}}]
+                }}}}},
+            {"content":{"__typename":"TimelineTimelineCursor","cursor_type":"Bottom","value":"next-page"}}
+        ]}]}}});
+        let (tweets, cursor) = extract_tweets_and_cursor(&data);
+        assert_eq!(tweets.len(), 1);
+        assert_eq!(cursor.as_deref(), Some("next-page"));
+        let items = media_from_tweet(&tweets[0]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].author, "example");
+        assert_eq!(items[0].text, "A modern post");
+        assert_eq!(items[0].date, "2024-02-29T12:00:00Z");
+        assert_eq!(
+            items[0].bookmark_sort_index.as_deref(),
+            Some("1234567890123456789")
+        );
+        assert_eq!(items[0].video_qualities[0].height, Some(720));
+        assert_eq!(date_from_millis(0).as_deref(), Some("1970-01-01T00:00:00Z"));
+        assert!(date_from_millis(-1).is_none());
+    }
 
     #[test]
     fn video_qualities_are_real_mp4_variants_best_first() {
@@ -1912,6 +2038,86 @@ mod tests {
                 .expect("the nearest query id should belong to Bookmarks");
         assert_eq!(adjacent_spec.query_id, "right-id");
         assert_eq!(adjacent_spec.feature_switches, ["needed"]);
+    }
+
+    /// Opt in explicitly; reads one bookmark but never imports or downloads it.
+    /// This catches changes in X's authenticated-vs-anonymous entry page that
+    /// synthetic descriptor fixtures cannot exercise.
+    #[test]
+    #[ignore = "requires BURROW_X_LIVE_LIBRARY and network access to X"]
+    fn live_session_discovers_and_reads_bookmarks() {
+        let root = std::env::var_os("BURROW_X_LIVE_LIBRARY")
+            .expect("set BURROW_X_LIVE_LIBRARY to the existing library directory");
+        let session: XSession = serde_json::from_str(
+            &std::fs::read_to_string(PathBuf::from(root).join(SESSION_FILE))
+                .expect("read saved session"),
+        )
+        .expect("parse saved session");
+        let client = XClient::new(session).expect("X client");
+        let specs = client.discover(&["Bookmarks"]).expect("discover Bookmarks");
+        assert_eq!(specs.len(), 1);
+        assert!(!specs[0].query_id.is_empty());
+        let result = client
+            .fetch_bookmarks(
+                &specs[0],
+                &BookmarkSource::All,
+                &FetchOptions {
+                    limit: 1,
+                    ..Default::default()
+                },
+            )
+            .expect("read bookmarks with the discovered query");
+        assert!(result.pages > 0);
+        assert!(
+            result.posts_scanned > 0,
+            "timeline reader must recognize actual posts"
+        );
+        assert!(
+            !result.items.is_empty(),
+            "media reader must recognize actual media"
+        );
+        assert!(
+            !result.items[0].date.is_empty(),
+            "post dates must remain sortable"
+        );
+        let first_page = client
+            .graphql(&specs[0], "Bookmarks", serde_json::json!({"count":2}))
+            .expect("read small first page");
+        let (first, cursor) = extract_tweets_and_cursor(&first_page);
+        if let Some(cursor) = cursor {
+            let next_page = client
+                .graphql(
+                    &specs[0],
+                    "Bookmarks",
+                    serde_json::json!({"count":2,"cursor":cursor}),
+                )
+                .expect("read next page");
+            assert!(timeline_instructions(&next_page).is_some());
+            let (next, _) = extract_tweets_and_cursor(&next_page);
+            if let (Some(first), Some(next)) = (first.first(), next.first()) {
+                assert_ne!(
+                    first.get("rest_id"),
+                    next.get("rest_id"),
+                    "cursor must advance"
+                );
+            }
+        }
+        let folder_specs = client
+            .discover(&["BookmarkFoldersSlice", "BookmarkFolderTimeline"])
+            .expect("discover folder operations");
+        let folders = client.folders(&folder_specs[0]).expect("read folder list");
+        if let Some((_, id)) = folders.first() {
+            client
+                .fetch_bookmarks(
+                    &folder_specs[1],
+                    &BookmarkSource::Folder(id.clone()),
+                    &FetchOptions {
+                        limit: 1,
+                        ..Default::default()
+                    },
+                )
+                .expect("read folder timeline");
+        }
     }
 
     #[test]

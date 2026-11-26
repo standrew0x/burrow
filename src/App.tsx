@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { MouseEvent } from "react";
+import type Hls from "hls.js";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
@@ -7,12 +9,15 @@ import {
   addLinks,
   addToBoard,
   createBoard,
+  createVirtualClip,
   captureVideoFrame,
   captureRenderedVideoFrame,
   deleteAssets,
   deleteBoard,
   downloadAssets,
   importPaths,
+  relinkLocalAsset,
+  openLocalSource,
   isPlayableInline,
   libraryRoot,
   listAssets,
@@ -25,6 +30,7 @@ import {
   blobUrl,
   removeFromBoard,
   renameBoard,
+  renderVideoClip,
   searchAssets,
   setNote,
   syncFromX,
@@ -35,7 +41,9 @@ import {
   xDownloadsFolder,
   xStatus,
   xVideoQualities,
+  openboardStatus, openboardBoards, pairOpenboard, disconnectOpenboard, sendToOpenboard,
 } from "./api";
+import type { OpenboardStatus, OpenboardBoard } from "./api";
 import type {
   Asset,
   Board,
@@ -46,6 +54,8 @@ import type {
   XStatus,
   XVideoQuality,
 } from "./types";
+import burrowMark from "../src-tauri/icons/128x128.png";
+import { DialogHeader, Icon, Modal, Popover } from "./ui";
 import "./App.css";
 
 interface Notice {
@@ -76,6 +86,8 @@ interface Notice {
   scanned?: string;
   /** Present when a video frame was saved into the library. */
   captured?: string;
+  /** Present when a virtual or rendered video clip was created. */
+  clipped?: string;
 }
 
 /** Anything that looks like a link the app could resolve. */
@@ -104,6 +116,8 @@ function sourceLabel(value: string | null): string | null {
     }
     if (host === "open.spotify.com" || host === "spotify.link") return "Spotify";
     if (host === "music.apple.com") return "Apple Music";
+    if (host === "instagram.com" || host === "m.instagram.com") return "Instagram";
+    if (host === "vimeo.com" || host === "player.vimeo.com") return "Vimeo";
     if (["x.com", "twitter.com", "mobile.x.com", "mobile.twitter.com"].includes(host)) {
       return "X";
     }
@@ -116,6 +130,12 @@ function sourceLabel(value: string | null): string | null {
 function isMusicSource(value: string | null): boolean {
   const label = sourceLabel(value);
   return label === "YouTube" || label === "Spotify" || label === "Apple Music";
+}
+
+function adaptiveVimeo(asset: Asset | null): boolean {
+  if (!asset || asset.state !== "linked" || sourceLabel(asset.sourceUrl) !== "Vimeo") return false;
+  if (asset.adaptiveStream) return true;
+  try { return new URL(asset.remoteUrl ?? "").pathname.endsWith(".m3u8"); } catch { return false; }
 }
 
 /** Batch sizes offered next to the Sync button.
@@ -203,14 +223,48 @@ function formatDuration(ms: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
+function formatFrameTime(ms: number): string {
+  const safe = Math.max(0, Math.round(ms));
+  const totalSeconds = Math.floor(safe / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  const millis = safe % 1000;
+  return `${minutes}:${String(seconds).padStart(2, "0")}.${String(millis).padStart(3, "0")}`;
+}
+
 type SortKey = "added" | "name" | "posted" | "xSaved" | "kind" | "size" | "duration";
 type SortDirection = "asc" | "desc";
 type SourceFilter = "all" | "local" | "x" | "links";
 type Theme = "light" | "dark";
+type ViewLayout = "grid" | "list";
+type BoardDialog = { kind: "create"; assetIds: number[] } | { kind: "rename"; board: Board };
+type Confirmation = {
+  title: string;
+  detail: string;
+  extra?: string;
+  action: string;
+  danger?: boolean;
+  run: () => Promise<void>;
+};
+
+const SORT_OPTIONS: { key: SortKey; label: string }[] = [
+  { key: "added", label: "Date added to Burrow" },
+  { key: "name", label: "Name" },
+  { key: "posted", label: "Date posted on X" },
+  { key: "xSaved", label: "Saved order on X" },
+  { key: "kind", label: "Media type" },
+  { key: "size", label: "File size" },
+  { key: "duration", label: "Video duration" },
+];
 
 const NAME_COLLATOR = new Intl.Collator(undefined, {
   numeric: true,
   sensitivity: "base",
+});
+
+const SOURCE_DATE = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
+const IMPORT_DATE = new Intl.DateTimeFormat(undefined, {
+  month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit",
 });
 
 /** Compare decimal strings without losing precision in JavaScript numbers. */
@@ -242,12 +296,7 @@ function formatSourceDate(value: string): string {
   const date = new Date(value.includes("T") ? value : `${value}T12:00:00`);
   return Number.isNaN(date.getTime())
     ? value
-    : new Intl.DateTimeFormat(undefined, {
-        month: "short",
-        day: "numeric",
-        year: "numeric",
-        ...(value.includes("T") ? { hour: "numeric", minute: "2-digit" } : {}),
-      }).format(date);
+    : (value.includes("T") ? IMPORT_DATE : SOURCE_DATE).format(date);
 }
 
 function formatImportedDate(value: number): string {
@@ -262,13 +311,7 @@ function formatImportedDate(value: number): string {
   const date = new Date(milliseconds);
   return Number.isNaN(date.getTime())
     ? "Unknown"
-    : new Intl.DateTimeFormat(undefined, {
-        month: "short",
-        day: "numeric",
-        year: "numeric",
-        hour: "numeric",
-        minute: "2-digit",
-      }).format(date);
+    : IMPORT_DATE.format(date);
 }
 
 function sourceGroup(asset: Asset): Exclude<SourceFilter, "all"> {
@@ -276,8 +319,107 @@ function sourceGroup(asset: Asset): Exclude<SourceFilter, "all"> {
   return sourceLabel(asset.sourceUrl) === "X" ? "x" : "links";
 }
 
-/** Readable ink over a swatch, chosen from OkLab lightness. */
-const swatchInk = (l: number) => (l > 0.62 ? "#111" : "#fff");
+function originalPathLabel(value: string) {
+  const prefix = "\\\\?\\";
+  if (value.startsWith(prefix + "UNC\\")) return "\\\\" + value.slice(8);
+  return value.startsWith(prefix) ? value.slice(4) : value;
+}
+
+type GalleryProps = {
+  assets: Asset[];
+  selected: Set<number>;
+  downloading: Set<number>;
+  layout: ViewLayout;
+  sortKey: SortKey;
+  onOpen: (event: MouseEvent, asset: Asset) => void;
+  onSelect: (event: MouseEvent, id: number) => void;
+  onNote: (asset: Asset) => void;
+  onDownload: (ids: number[]) => void;
+  onColour: (hex: string) => void;
+};
+
+// Playback time and dialog keystrokes change often. Keep the reference sheet
+// out of those renders, even when hundreds of cards are visible in the library.
+const LibraryGallery = memo(function LibraryGallery({ assets, selected, downloading, layout, sortKey, onOpen, onSelect, onNote, onDownload, onColour }: GalleryProps) {
+  return (
+    <section className={`grid${layout === "list" ? " grid--list" : ""}`} aria-label="References">
+      {assets.map((asset, index) => {
+        const name = asset.originalName ?? asset.hash.slice(0, 12);
+        const source = sourceLabel(asset.sourceUrl);
+        const isVideo = asset.kind === "video";
+        const isLinked = asset.state === "linked";
+        const isClip = asset.clipSourceAssetId !== null;
+        const artwork = isMusicSource(asset.sourceUrl);
+        const checked = selected.has(asset.id);
+        const date = sortKey === "posted" && asset.postedAt ? `Posted ${formatSourceDate(asset.postedAt)}`
+          : sortKey === "xSaved" && asset.xBookmarkSortIndex ? `X save #${index + 1}`
+          : sortKey === "added" ? `Added ${formatImportedDate(asset.importedAt)}` : null;
+        return (
+          <figure className={`tile${checked ? " tile--selected" : ""}`} key={asset.id}>
+            <div className="tile__visual">
+              <div className="tile__media">
+                <button className="tile__preview" type="button" onClick={(event) => onOpen(event, asset)}
+                  title={`${isVideo ? "Play" : "View"} ${name}`} aria-label={`${isVideo ? "Play" : "View"} ${name}`}>
+                  <img src={thumbUrl(asset)} alt="" loading="lazy" decoding="async" draggable={false} />
+                  {isVideo && <span className="tile__duration"><Icon name="play" size={13} />
+                    {asset.durationMs !== null ? formatDuration(asset.durationMs) : "Video"}</span>}
+                </button>
+                <button type="button" className="tile__select" aria-pressed={checked}
+                  aria-label={`${checked ? "Deselect" : "Select"} ${name}`} title={checked ? "Deselect" : "Select (Shift-click for a range)"}
+                  onClick={(event) => onSelect(event, asset.id)}>
+                  {checked && <Icon name="check" size={15} />}
+                </button>
+                {isClip && <span className="tile__clipBadge"><Icon name="scissors" size={12} /> Clip</span>}
+              </div>
+              {asset.swatches.length > 0 && <div className="palette" role="group" aria-label="Reference colours">
+                {asset.swatches.map((swatch, i) => (
+                  <button type="button" key={i} className="palette__swatch" style={{ background: swatch.hex, flexGrow: swatch.weight }}
+                    title={`Find similar colours: ${swatch.hex}`} aria-label={`Find references with colour ${swatch.hex}`}
+                    onClick={() => onColour(swatch.hex)} />
+                ))}
+              </div>}
+            </div>
+            <figcaption className="tile__meta">
+              <div className="tile__text">
+                <button type="button" className="tile__name" title={name} onClick={(event) => onOpen(event, asset)}>{name}</button>
+                <div className="tile__details">
+                  <span>{asset.width && asset.height ? `${asset.width} × ${asset.height}` : isVideo ? "Video" : "Image"}</span>
+                  {asset.localPath ? (
+                    <span className={asset.sourceAvailable ? "" : "tile__unavailable"} title={asset.localPath}>
+                      {asset.sourceAvailable ? "On drive" : "File unavailable"}
+                    </span>
+                  ) : isLinked ? (
+                    <span className="tile__linked"><Icon name="cloud" size={13} />{isClip ? "Virtual clip" : "Linked"}</span>
+                  ) : <span>{formatBytes(asset.bytes)}</span>}
+                  {source && asset.sourceUrl && (
+                    <button className="tile__source" type="button" title={`Open source on ${source}`}
+                      onClick={() => void openUrl(asset.sourceUrl!)}>{source}<Icon name="external" size={12} /></button>
+                  )}
+                </div>
+                {asset.note && <button className="tile__noteText" type="button" title={asset.note} onClick={() => onNote(asset)}>{asset.note}</button>}
+              </div>
+              {date && <span className="tile__date" title={date}>{date}</span>}
+              <div className="tile__actions">
+                {isLinked && !isClip && (
+                  <button type="button" className="iconButton" disabled={downloading.size > 0}
+                    title={artwork ? "Save cover artwork" : "Download for offline use"}
+                    aria-label={`${artwork ? "Save artwork for" : "Download"} ${name}`} onClick={() => onDownload([asset.id])}>
+                    {downloading.has(asset.id) ? <span className="spinner" /> : <Icon name="download" size={16} />}
+                  </button>
+                )}
+                <button type="button" className={`iconButton${asset.note ? " tile__note--has" : ""}`}
+                  aria-label={asset.note ? `Edit note for ${name}` : `Add a note to ${name}`}
+                  title={asset.note ? "Edit note" : "Add note"} onClick={() => onNote(asset)}>
+                  <Icon name="note" size={16} />
+                </button>
+              </div>
+            </figcaption>
+          </figure>
+        );
+      })}
+    </section>
+  );
+});
 
 export default function App() {
   const [assets, setAssets] = useState<Asset[]>([]);
@@ -289,6 +431,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [root, setRoot] = useState("");
   const [viewing, setViewing] = useState<Asset | null>(null);
+  const [locatingFile, setLocatingFile] = useState(false);
   const [viewerFullscreen, setViewerFullscreen] = useState(false);
   const viewerFrame = useRef<HTMLDivElement | null>(null);
   const viewerVideo = useRef<HTMLVideoElement | null>(null);
@@ -298,6 +441,21 @@ export default function App() {
   const [videoQualityUrl, setVideoQualityUrl] = useState<string | null>(null);
   const [qualitiesLoading, setQualitiesLoading] = useState(false);
   const [qualityError, setQualityError] = useState<string | null>(null);
+  const vimeoPlayer = useRef<Hls | null>(null);
+  const [vimeoLevels, setVimeoLevels] = useState<{ index: number; label: string }[]>([]);
+  const [vimeoLevel, setVimeoLevel] = useState(-1);
+  const [clipOpen, setClipOpen] = useState(false);
+  const [clipStartMs, setClipStartMs] = useState(0);
+  const [clipEndMs, setClipEndMs] = useState(0);
+  const [clipName, setClipName] = useState("");
+  const [clipPrecise, setClipPrecise] = useState(true);
+  const [clipPreviewing, setClipPreviewing] = useState(false);
+  const [creatingClip, setCreatingClip] = useState(false);
+  const [viewerDurationMs, setViewerDurationMs] = useState(0);
+  const [viewerPositionMs, setViewerPositionMs] = useState(0);
+  const frameDurationSeconds = useRef(1 / 30);
+  const lastVideoFrame = useRef<{ mediaTime: number; presentedFrames: number } | null>(null);
+  const videoFrameCallback = useRef<number | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncBatch, setSyncBatch] = useState<number>(DEFAULT_SYNC_BATCH);
   const [syncOpen, setSyncOpen] = useState(false);
@@ -314,13 +472,37 @@ export default function App() {
   const [xChecking, setXChecking] = useState(false);
   const [authTokenInput, setAuthTokenInput] = useState("");
   const [ct0Input, setCt0Input] = useState("");
+  const [connectError, setConnectError] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [linkOpen, setLinkOpen] = useState(false);
+  const [linkError, setLinkError] = useState<string | null>(null);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [openboardTargets, setOpenboardTargets] = useState<number[] | null>(null);
+  const [openboardConnection, setOpenboardConnection] = useState<OpenboardStatus | null>(null);
+  const [openboardList, setOpenboardList] = useState<OpenboardBoard[]>([]);
+  const [openboardChoice, setOpenboardChoice] = useState("");
+  const [openboardCode, setOpenboardCode] = useState("");
+  const [openboardPort, setOpenboardPort] = useState(47831);
+  const [openboardCopy, setOpenboardCopy] = useState(false);
+  const [openboardBusy, setOpenboardBusy] = useState(false);
+  const [openboardError, setOpenboardError] = useState<string | null>(null);
+  const [openboardMessage, setOpenboardMessage] = useState<string | null>(null);
+  const [boardDialog, setBoardDialog] = useState<BoardDialog | null>(null);
+  const [boardName, setBoardName] = useState("");
+  const [boardBusy, setBoardBusy] = useState(false);
+  const [boardError, setBoardError] = useState<string | null>(null);
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const [viewerMessage, setViewerMessage] = useState<string | null>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const assetRequest = useRef(0);
+  const addingLinkRequest = useRef(false);
 
   /** null = the whole library. */
   const [activeBoardId, setActiveBoardId] = useState<number | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [linkInput, setLinkInput] = useState("");
   /** Reference whose note is open for editing, and the draft text. */
-  const [editingNote, setEditingNote] = useState<number | null>(null);
+  const [editingNote, setEditingNote] = useState<Asset | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [searchFilter, setSearchFilter] = useState<string | null>(null);
@@ -337,8 +519,10 @@ export default function App() {
   const [theme, setTheme] = useState<Theme>(() =>
     window.localStorage.getItem("burrow-theme") === "dark" ? "dark" : "light",
   );
+  const [viewLayout, setViewLayout] = useState<ViewLayout>(() =>
+    window.localStorage.getItem("burrow-library-layout") === "list" ? "list" : "grid",
+  );
   const selectionAnchor = useRef<number | null>(null);
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const activeBoard = useMemo(
     () => boards.find((b) => b.id === activeBoardId) ?? null,
@@ -404,6 +588,42 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
+    window.localStorage.setItem("burrow-library-layout", viewLayout);
+  }, [viewLayout]);
+
+  const clearSelection = useCallback(() => {
+    selectionAnchor.current = null;
+    setSelected(new Set());
+  }, []);
+
+  const applySearch = useCallback((query: string) => {
+    const next = query.trim() || null;
+    if (next === searchFilter) return;
+    setLoading(true);
+    setSearchFilter(next);
+    clearSelection();
+  }, [clearSelection, searchFilter]);
+
+  useEffect(() => {
+    if (showDismissed || (searchQuery.trim() || null) === searchFilter) return;
+    const timer = window.setTimeout(() => applySearch(searchQuery), 220);
+    return () => window.clearTimeout(timer);
+  }, [applySearch, searchFilter, searchQuery, showDismissed]);
+
+  useEffect(() => {
+    if (viewing || linkOpen || connectOpen || syncOpen || boardDialog || confirmation || shortcutsOpen || editingNote || openboardTargets) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k" && !showDismissed) {
+        event.preventDefault();
+        searchInput.current?.focus();
+        searchInput.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [viewing, linkOpen, connectOpen, syncOpen, boardDialog, confirmation, shortcutsOpen, editingNote, showDismissed, openboardTargets]);
+
+  useEffect(() => {
     const onFullscreenChange = () =>
       setViewerFullscreen(document.fullscreenElement === viewerFrame.current);
     document.addEventListener("fullscreenchange", onFullscreenChange);
@@ -431,7 +651,9 @@ export default function App() {
         if (cancelled) return;
         setVideoQualities(qualities);
         const initial =
-          qualities.find((quality) => quality.url === viewing.remoteUrl) ?? qualities[0];
+          qualities.find(
+            (quality) => quality.url === (viewing.clipQualityUrl ?? viewing.remoteUrl),
+          ) ?? qualities[0];
         setVideoQualityUrl(initial?.url ?? null);
       })
       .catch(() => {
@@ -447,6 +669,90 @@ export default function App() {
     };
   }, [viewing]);
 
+  useEffect(() => {
+    setVimeoLevels([]);
+    setVimeoLevel(-1);
+    const video = viewerVideo.current;
+    if (!adaptiveVimeo(viewing) || !video || !viewing) return;
+    const url = playbackUrl(viewing);
+    if (!url) return;
+    let cancelled = false;
+    let active: Hls | null = null;
+    void import("hls.js").then(({ default: Hls }) => {
+      if (cancelled) return;
+      if (!Hls.isSupported()) {
+        if (video.canPlayType("application/vnd.apple.mpegurl")) video.src = url;
+        else setPlaybackFailed(true);
+        return;
+      }
+      const hls = new Hls({ enableWorker: false, maxBufferLength: 20, maxMaxBufferLength: 40,
+        backBufferLength: 15, capLevelToPlayerSize: true });
+      active = hls;
+      vimeoPlayer.current = hls;
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        setVimeoLevels(hls.levels.map((level, index) => ({ index, label: `${level.height}p` })));
+        const cap = hls.levels.reduce((last, level, index) => level.height <= 720 ? index : last, -1);
+        if (cap >= 0) hls.autoLevelCapping = cap;
+        void video.play().catch(() => {});
+      });
+      hls.on(Hls.Events.ERROR, (_event, data) => {
+        if (data.fatal) setPlaybackFailed(true);
+      });
+      hls.loadSource(url);
+      hls.attachMedia(video);
+    }).catch(() => { if (!cancelled) setPlaybackFailed(true); });
+    return () => { cancelled = true; active?.destroy(); vimeoPlayer.current = null; };
+  }, [viewing]);
+
+  useEffect(() => {
+    setViewerMessage(null);
+    setClipOpen(false);
+    setClipName("");
+    setCreatingClip(false);
+    setClipPreviewing(false);
+    setViewerPositionMs(viewing?.clipStartMs ?? 0);
+    setViewerDurationMs(viewing?.durationMs ?? 0);
+    setClipStartMs(viewing?.clipStartMs ?? 0);
+    setClipEndMs(viewing?.clipEndMs ?? viewing?.durationMs ?? 0);
+    frameDurationSeconds.current = 1 / 30;
+    lastVideoFrame.current = null;
+  }, [viewing?.id]);
+
+  const watchVideoFrames = useCallback((video: HTMLVideoElement) => {
+    if (!("requestVideoFrameCallback" in video)) return;
+    if (videoFrameCallback.current !== null) {
+      video.cancelVideoFrameCallback(videoFrameCallback.current);
+    }
+    const sample = (_now: number, metadata: VideoFrameCallbackMetadata) => {
+      const previous = lastVideoFrame.current;
+      if (previous) {
+        const frames = metadata.presentedFrames - previous.presentedFrames;
+        const elapsed = metadata.mediaTime - previous.mediaTime;
+        if (frames > 0 && elapsed > 0) {
+          const perFrame = elapsed / frames;
+          if (perFrame >= 1 / 240 && perFrame <= 1 / 10) {
+            frameDurationSeconds.current = perFrame;
+          }
+        }
+      }
+      lastVideoFrame.current = {
+        mediaTime: metadata.mediaTime,
+        presentedFrames: metadata.presentedFrames,
+      };
+      videoFrameCallback.current = video.requestVideoFrameCallback(sample);
+    };
+    videoFrameCallback.current = video.requestVideoFrameCallback(sample);
+  }, []);
+
+  useEffect(() => {
+    const video = viewerVideo.current;
+    return () => {
+      if (video && videoFrameCallback.current !== null) {
+        video.cancelVideoFrameCallback(videoFrameCallback.current);
+      }
+    };
+  }, [viewing?.id]);
+
   const refreshBoards = useCallback(async () => {
     try {
       setBoards(await listBoards());
@@ -456,19 +762,30 @@ export default function App() {
   }, []);
 
   const refresh = useCallback(async () => {
+    const request = ++assetRequest.current;
     try {
+      let next: Asset[];
       if (activeBoardId !== null) {
-        setAssets(await listBoardAssets(activeBoardId, VIEW_LIMIT, 0));
+        if (searchFilter) {
+          const [items, matches] = await Promise.all([
+            listBoardAssets(activeBoardId, VIEW_LIMIT, 0),
+            searchAssets(searchFilter, COLOR_TOLERANCE, VIEW_LIMIT),
+          ]);
+          const ids = new Set(matches.map((asset) => asset.id));
+          next = items.filter((asset) => ids.has(asset.id));
+        } else {
+          next = await listBoardAssets(activeBoardId, VIEW_LIMIT, 0);
+        }
       } else if (searchFilter) {
-        setAssets(await searchAssets(searchFilter, COLOR_TOLERANCE, VIEW_LIMIT));
+        next = await searchAssets(searchFilter, COLOR_TOLERANCE, VIEW_LIMIT);
       } else {
-        setAssets(await listAssets(VIEW_LIMIT, 0));
+        next = await listAssets(VIEW_LIMIT, 0);
       }
-      setError(null);
+      if (request === assetRequest.current) setAssets(next);
     } catch (e) {
-      setError(String(e));
+      if (request === assetRequest.current) setError(String(e));
     } finally {
-      setLoading(false);
+      if (request === assetRequest.current) setLoading(false);
     }
   }, [activeBoardId, searchFilter]);
 
@@ -500,7 +817,7 @@ export default function App() {
 
   const connectX = async () => {
     setXChecking(true);
-    setError(null);
+    setConnectError(null);
     try {
       if (DEMO_MODE) {
         await new Promise((resolve) => window.setTimeout(resolve, 900));
@@ -522,7 +839,7 @@ export default function App() {
         setConnectOpen(false);
       }
     } catch (e) {
-      setError(String(e));
+      setConnectError(String(e));
     } finally {
       setXChecking(false);
     }
@@ -542,15 +859,26 @@ export default function App() {
       setXState(await clearXSession());
       setFolders([]);
     } catch (e) {
-      setError(String(e));
+      setConnectError(String(e));
     }
   };
+
+  const returnToLibrary = useCallback(() => {
+    setShowDismissed(false);
+    setActiveBoardId(null);
+    setSearchFilter(null);
+    setSearchQuery("");
+    setSourceFilter("all");
+    clearSelection();
+    window.scrollTo(0, 0);
+  }, [clearSelection]);
 
   const runImport = useCallback(
     async (paths: string[]) => {
       if (paths.length === 0) return;
       setImportingCount(paths.length);
       setNotice(null);
+      setError(null);
       try {
         const report = await importPaths(paths);
         setNotice({
@@ -560,9 +888,7 @@ export default function App() {
         });
         // A drop always lands in the library, so show it there rather than
         // leaving the user staring at an unchanged board.
-        setActiveBoardId(null);
-        setSearchFilter(null);
-        setSearchQuery("");
+        returnToLibrary();
         await refresh();
         await refreshBoards();
       } catch (e) {
@@ -571,8 +897,31 @@ export default function App() {
         setImportingCount(null);
       }
     },
-    [refresh, refreshBoards],
+    [refresh, refreshBoards, returnToLibrary],
   );
+
+  const locateOriginal = async (asset: Asset) => {
+    if (locatingFile) return;
+    setLocatingFile(true);
+    try {
+      const chosen = await openFileDialog({
+        title: "Locate original file",
+        multiple: false,
+        directory: false,
+        filters: [{ name: "Original media", extensions: [asset.ext] }],
+      });
+      if (!chosen || Array.isArray(chosen)) return;
+      const updated = await relinkLocalAsset(asset.id, chosen);
+      setAssets((previous) => previous.map((item) => item.id === updated.id ? updated : item));
+      setViewing((current) => current?.id === updated.id ? updated : current);
+      setPlaybackFailed(false);
+      setError(null);
+    } catch (error) {
+      setError(String(error));
+    } finally {
+      setLocatingFile(false);
+    }
+  };
 
   // Tauri's native drag-drop, not React's onDrop. With dragDropEnabled (the
   // default) Tauri intercepts the OS drop and HTML5 drag events never fire, so
@@ -610,15 +959,15 @@ export default function App() {
 
   const runAddLinks = useCallback(
     async (urls: string[]) => {
-      if (urls.length === 0) return;
+      if (urls.length === 0 || addingLinkRequest.current) return;
+      addingLinkRequest.current = true;
       setAddingLinks(true);
       setError(null);
+      setLinkError(null);
       setNotice(null);
       try {
         const report = await addLinks(urls);
-        setActiveBoardId(null);
-        setSearchFilter(null);
-        setSearchQuery("");
+        returnToLibrary();
         setNotice({
           imported: report.imported.length,
           duplicates: report.duplicates,
@@ -629,15 +978,18 @@ export default function App() {
           failed: report.failed,
         });
         setLinkInput("");
+        setLinkOpen(false);
         await refresh();
         await refreshBoards();
       } catch (e) {
         setError(String(e));
+        setLinkError(String(e));
       } finally {
+        addingLinkRequest.current = false;
         setAddingLinks(false);
       }
     },
-    [refresh, refreshBoards],
+    [refresh, refreshBoards, returnToLibrary],
   );
 
   // Paste is the primary way links get in. Dragging a link cannot be caught:
@@ -648,6 +1000,7 @@ export default function App() {
   // drops, which is the worse trade.
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
+      if (viewing || linkOpen || connectOpen || syncOpen || boardDialog || confirmation || shortcutsOpen || editingNote || openboardTargets) return;
       const target = e.target as HTMLElement | null;
       // Never steal a paste aimed at a field — the cookie inputs and the link
       // box itself are all typed into.
@@ -666,7 +1019,7 @@ export default function App() {
     };
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }, [runAddLinks]);
+  }, [runAddLinks, viewing, linkOpen, connectOpen, syncOpen, boardDialog, confirmation, shortcutsOpen, editingNote, openboardTargets]);
 
   const runDownload = useCallback(
     async (ids: number[]): Promise<DownloadReport | null> => {
@@ -706,27 +1059,25 @@ export default function App() {
       const selected = await openFileDialog({
         multiple: true,
         directory: false,
-        pickerMode: "media",
-        fileAccessMode: "copy",
         filters: [
           {
             name: "Images and video",
             extensions: [
-              "png",
-              "jpg",
-              "jpeg",
-              "webp",
-              "gif",
-              "avif",
-              "bmp",
-              "tif",
-              "tiff",
-              "mp4",
-              "m4v",
-              "mov",
-              "webm",
-              "mkv",
-            ],
+                  "png",
+                  "jpg",
+                  "jpeg",
+                  "webp",
+                  "gif",
+                  "avif",
+                  "bmp",
+                  "tif",
+                  "tiff",
+                  "mp4",
+                  "m4v",
+                  "mov",
+                  "webm",
+                  "mkv",
+                ],
           },
         ],
       });
@@ -764,10 +1115,10 @@ export default function App() {
     [runDownload],
   );
 
-  const openNote = (asset: Asset) => {
-    setEditingNote(asset.id);
+  const openNote = useCallback((asset: Asset) => {
+    setEditingNote(asset);
     setNoteDraft(asset.note ?? "");
-  };
+  }, []);
 
   const cancelNote = () => {
     setEditingNote(null);
@@ -787,12 +1138,13 @@ export default function App() {
       setAssets((prev) =>
         prev.map((a) => (a.id === assetId ? { ...a, note: stored } : a)),
       );
+      if (searchFilter) await refresh();
     } catch (e) {
       setError(String(e));
     }
   };
 
-  const selectFromPointer = (event: React.MouseEvent, id: number) => {
+  const selectFromPointer = useCallback((event: MouseEvent, id: number) => {
     event.stopPropagation();
     const additive = event.ctrlKey || event.metaKey;
     const anchor = selectionAnchor.current;
@@ -820,29 +1172,38 @@ export default function App() {
       return next;
     });
     selectionAnchor.current = id;
-  };
+  }, [sortedAssets]);
 
-  const openViewer = (event: React.MouseEvent, asset: Asset) => {
+  const openViewer = useCallback((event: MouseEvent, asset: Asset) => {
     if (event.shiftKey || event.ctrlKey || event.metaKey) {
       selectFromPointer(event, asset.id);
       return;
     }
+    setError(null);
     setPlaybackFailed(false);
     setViewing(asset);
-  };
+  }, [selectFromPointer]);
 
-  const clearSelection = () => {
-    selectionAnchor.current = null;
-    setSelected(new Set());
-  };
+  const findColour = useCallback((hex: string) => {
+    if (activeBoardId !== null || searchFilter !== hex) setLoading(true);
+    setActiveBoardId(null);
+    setSourceFilter("all");
+    setSearchQuery(hex);
+    setSearchFilter(hex);
+    clearSelection();
+    window.scrollTo(0, 0);
+  }, [activeBoardId, searchFilter, clearSelection]);
 
   const stepViewer = useCallback(
     (direction: -1 | 1) => {
+      setError(null);
+      setPlaybackFailed(false);
       setViewing((current) => {
         if (!current || sortedAssets.length < 2) return current;
         const index = sortedAssets.findIndex((asset) => asset.id === current.id);
-        const next = (Math.max(index, 0) + direction + sortedAssets.length) % sortedAssets.length;
-        setPlaybackFailed(false);
+        const next = index === -1
+          ? direction === 1 ? 0 : sortedAssets.length - 1
+          : (index + direction + sortedAssets.length) % sortedAssets.length;
         return sortedAssets[next];
       });
     },
@@ -858,15 +1219,108 @@ export default function App() {
   }, []);
 
   const toggleViewerFullscreen = async () => {
-    if (document.fullscreenElement === viewerFrame.current) {
-      await document.exitFullscreen();
-    } else {
-      await viewerFrame.current?.requestFullscreen();
+    try {
+      if (document.fullscreenElement === viewerFrame.current) {
+        await document.exitFullscreen();
+      } else {
+        await viewerFrame.current?.requestFullscreen();
+      }
+    } catch {
+      setError("Full screen is unavailable in this window.");
+    }
+  };
+
+  const scrubFrame = useCallback(
+    (direction: -1 | 1) => {
+      const video = viewerVideo.current;
+      if (!video || !viewing || viewing.kind !== "video" || !Number.isFinite(video.currentTime)) {
+        return;
+      }
+      video.pause();
+      setClipPreviewing(false);
+      const frame = frameDurationSeconds.current;
+      const lower = (viewing.clipStartMs ?? 0) / 1000;
+      const naturalEnd = Number.isFinite(video.duration) ? video.duration : video.currentTime + frame;
+      const upper = Math.max(lower, (viewing.clipEndMs ?? naturalEnd * 1000) / 1000);
+      const lastFrame = Math.max(lower, upper - frame / 2);
+      const next = Math.min(lastFrame, Math.max(lower, video.currentTime + direction * frame));
+      video.currentTime = next;
+      setViewerPositionMs(Math.round(next * 1000));
+    },
+    [viewing],
+  );
+
+  const openClipEditor = () => {
+    const video = viewerVideo.current;
+    if (!video || !viewing || viewing.kind !== "video" || viewing.clipSourceAssetId !== null) return;
+    const duration = Math.round((Number.isFinite(video.duration) ? video.duration : 0) * 1000);
+    if (duration <= 0) {
+      setError("The video duration is not ready yet. Press play, then try again.");
+      return;
+    }
+    const position = Math.min(Math.round(video.currentTime * 1000), Math.max(0, duration - 10));
+    video.pause();
+    setViewerDurationMs(duration);
+    setClipStartMs(position);
+    setClipEndMs(duration);
+    setClipName("");
+    setClipPreviewing(false);
+    setClipOpen(true);
+    setError(null);
+  };
+
+  const closeClipEditor = useCallback(() => {
+    if (clipPreviewing) viewerVideo.current?.pause();
+    setClipPreviewing(false);
+    setClipOpen(false);
+  }, [clipPreviewing]);
+
+  const saveVideoClip = async () => {
+    if (!viewing || viewing.kind !== "video") return;
+    if (clipEndMs <= clipStartMs) {
+      setError("Choose an end point after the start point.");
+      return;
+    }
+    setCreatingClip(true);
+    setError(null);
+    try {
+      const result =
+        viewing.state === "linked"
+          ? await createVirtualClip(
+              viewing.id,
+              clipStartMs,
+              clipEndMs,
+              clipName.trim() || null,
+              activeBoardId,
+              videoQualityUrl,
+            )
+          : await renderVideoClip(
+              viewing.id,
+              clipStartMs,
+              clipEndMs,
+              clipName.trim() || null,
+              activeBoardId,
+              clipPrecise,
+            );
+      setNotice({
+        imported: 1,
+        duplicates: 0,
+        failed: [],
+        clipped: result.asset.originalName ?? "Video clip",
+      });
+      setClipOpen(false);
+      await refresh();
+      await refreshBoards();
+      setViewing((current) => current?.id === viewing.id ? result.asset : current);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setCreatingClip(false);
     }
   };
 
   const takeVideoSnapshot = useCallback(async () => {
-    if (!viewing || viewing.kind !== "video") return;
+    if (!viewing || viewing.kind !== "video" || capturingFrame) return;
     const video = viewerVideo.current;
     if (!video || !Number.isFinite(video.currentTime)) {
       setError("The video is not ready for a snapshot yet.");
@@ -892,6 +1346,7 @@ export default function App() {
         failed: [],
         captured: result.asset.originalName ?? "Video snapshot",
       });
+      setViewerMessage(result.duplicate ? "Frame already in your library." : "Snapshot saved to Screenshots.");
       await refresh();
       await refreshBoards();
     } catch (e) {
@@ -899,25 +1354,35 @@ export default function App() {
     } finally {
       setCapturingFrame(false);
     }
-  }, [activeBoardId, refresh, refreshBoards, viewing]);
+  }, [activeBoardId, capturingFrame, refresh, refreshBoards, viewing]);
 
   useEffect(() => {
-    if (!viewing) return;
+    if (!viewing || confirmation || openboardTargets) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "ArrowLeft") {
+      const target = event.target as HTMLElement | null;
+      if (target?.matches("input, textarea, select, [contenteditable='true']")) return;
+      const key = event.key.toLowerCase();
+      if (
+        viewing.kind === "video" &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.repeat &&
+        (key === "w" || key === "e")
+      ) {
+        event.preventDefault();
+        scrubFrame(key === "w" ? -1 : 1);
+      } else if (event.key === "ArrowLeft" && !clipOpen && target?.tagName !== "VIDEO") {
         event.preventDefault();
         stepViewer(-1);
-      } else if (event.key === "ArrowRight") {
+      } else if (event.key === "ArrowRight" && !clipOpen && target?.tagName !== "VIDEO") {
         event.preventDefault();
         stepViewer(1);
-      } else if (event.key === "Escape" && !document.fullscreenElement) {
-        event.preventDefault();
-        void closeViewer();
       } else if (
         event.shiftKey &&
         !event.ctrlKey &&
         !event.metaKey &&
-        event.key.toLowerCase() === "s" &&
+        key === "s" &&
         viewing.kind === "video" &&
         !event.repeat
       ) {
@@ -927,22 +1392,30 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeViewer, stepViewer, takeVideoSnapshot, viewing]);
+  }, [clipOpen, confirmation, scrubFrame, stepViewer, takeVideoSnapshot, viewing, openboardTargets]);
 
   /** Selected references that still live on someone else's server. */
   const selectedLinked = useMemo(
     () =>
-      assets.filter((a) => selected.has(a.id) && a.state === "linked").map((a) => a.id),
+      assets
+        .filter(
+          (asset) =>
+            selected.has(asset.id) &&
+            asset.state === "linked" &&
+            asset.clipSourceAssetId === null,
+        )
+        .map((asset) => asset.id),
     [assets, selected],
   );
 
   const showBoard = (id: number | null) => {
+    if (id !== activeBoardId || searchFilter) setLoading(true);
     setActiveBoardId(id);
     setSearchFilter(null);
     setSearchQuery("");
     setShowDismissed(false);
-    setMobileNavOpen(false);
     clearSelection();
+    window.scrollTo(0, 0);
   };
 
   const refreshDismissed = useCallback(async () => {
@@ -955,8 +1428,8 @@ export default function App() {
 
   const openDismissed = async () => {
     setShowDismissed(true);
-    setMobileNavOpen(false);
     clearSelection();
+    window.scrollTo(0, 0);
     await refreshDismissed();
   };
 
@@ -974,13 +1447,12 @@ export default function App() {
     setSyncing(true);
     setNotice(null);
     setError(null);
+    setSyncError(null);
     try {
       if (DEMO_MODE) {
         await new Promise((resolve) => window.setTimeout(resolve, 1200));
         const report = await importPaths(DEMO_X_PATHS);
-        setActiveBoardId(null);
-        setSearchFilter(null);
-        setSearchQuery("");
+        returnToLibrary();
         setNotice({
           imported: report.imported.length,
           duplicates: report.duplicates,
@@ -1007,9 +1479,7 @@ export default function App() {
       });
       // A sync always lands in the library, so show it there rather than
       // leaving the user on a board that did not change.
-      setActiveBoardId(null);
-      setSearchFilter(null);
-      setSearchQuery("");
+      returnToLibrary();
       setNotice({
         imported: report.imported,
         duplicates: report.duplicates,
@@ -1028,6 +1498,7 @@ export default function App() {
       await refresh();
       await refreshBoards();
     } catch (e) {
+      setSyncError(String(e));
       setError(String(e));
     } finally {
       setSyncing(false);
@@ -1045,18 +1516,47 @@ export default function App() {
     }
   };
 
-  const addSelectionToNewBoard = async () => {
-    const name = window.prompt("Name this board");
-    if (!name?.trim()) return;
+  const editBoard = (next: BoardDialog) => {
+    setBoardName(next.kind === "rename" ? next.board.name : "");
+    setBoardError(null);
+    setBoardDialog(next);
+  };
+
+  const saveBoard = async () => {
+    const name = boardName.trim();
+    if (!boardDialog || !name || boardBusy) return;
+    setBoardBusy(true);
+    setBoardError(null);
     try {
-      const board = await createBoard(name);
-      await addToBoard(board.id, [...selected]);
-      clearSelection();
+      if (boardDialog.kind === "rename") {
+        await renameBoard(boardDialog.board.id, name);
+      } else {
+        const board = await createBoard(name);
+        if (boardDialog.assetIds.length) await addToBoard(board.id, boardDialog.assetIds);
+        showBoard(board.id);
+        // The get-or-create command can return the board already being viewed.
+        if (activeBoardId === board.id) await refresh();
+      }
       await refreshBoards();
+      setBoardDialog(null);
     } catch (e) {
-      setError(String(e));
+      setBoardError(String(e));
+    } finally {
+      setBoardBusy(false);
     }
   };
+
+  const askDeleteBoard = (board: Board) => setConfirmation({
+    title: "Delete board?",
+    detail: `“${board.name}” will be removed. Its references will stay in your library.`,
+    action: "Delete board",
+    danger: true,
+    run: async () => {
+      await deleteBoard(board.id);
+      if (activeBoardId === board.id) showBoard(null);
+      await refreshBoards();
+    },
+  });
 
   const removeSelectionFromBoard = async () => {
     if (activeBoardId === null) return;
@@ -1082,695 +1582,359 @@ export default function App() {
     }
   };
 
-  /** The only irreversible action in the app, so it states exactly what goes. */
-  const deleteSelection = async () => {
-    const count = selected.size;
-    const plural = count === 1 ? "" : "s";
-    // How many of these will also stop being offered by future syncs. Stated up
-    // front: finding out later that deleting quietly changed what sync returns
-    // is indistinguishable from the sync breaking.
-    const fromSource = assets.filter(
-      (a) => selected.has(a.id) && (a.remoteUrl || a.sourceUrl),
-    ).length;
-    const confirmed = window.confirm(
-      `Permanently delete ${count} reference${plural}?\n\n` +
-        `The stored file${plural} and thumbnail${plural} will be erased from your ` +
-        `library, and ${count === 1 ? "it" : "they"} will be removed from every ` +
-        `board.\n\nYour original file${plural} on disk ${count === 1 ? "is" : "are"} ` +
-        `not touched. This cannot be undone.` +
-        (fromSource > 0
-          ? `\n\n${fromSource} of these came from a link or from X, so ${
-              fromSource === 1 ? "it" : "they"
-            } will also be kept out of future syncs. You can undo that under ` +
-            `Dismissed in the sidebar.`
-          : ""),
-    );
-    if (!confirmed) return;
+  const requestDelete = (items: Asset[], fromViewer = false) => {
+    if (items.length === 0) return;
+    const single = items.length === 1;
+    const fromSource = items.filter((asset) => asset.remoteUrl || asset.sourceUrl).length;
+    setConfirmation({
+      title: single ? "Delete this reference?" : `Delete ${items.length} references?`,
+      detail: single
+        ? "This removes the reference from all boards and erases Burrow’s copy. Your original file stays on disk."
+        : "This removes these references from all boards and erases Burrow’s copies. Your original files stay on disk.",
+      extra: fromSource > 0
+        ? "Linked references will also be skipped on future syncs. You can allow them again from Dismissed."
+        : undefined,
+      action: single ? "Delete reference" : `Delete ${items.length} references`,
+      danger: true,
+      run: async () => {
+        // Release the video before unlinking the file on Windows.
+        if (fromViewer) await closeViewer();
+        const report = await deleteAssets(items.map((asset) => asset.id));
+        clearSelection();
+        setNotice({
+          imported: 0,
+          duplicates: 0,
+          failed: report.orphanedFiles.map((path) => ({
+            path,
+            reason: "Reference removed, but its stored file could not be deleted.",
+          })),
+          deleted: report.deleted,
+          dismissed: report.dismissed,
+          bytesFreed: report.bytesFreed,
+        });
+        await refresh();
+        await refreshBoards();
+      },
+    });
+  };
 
+  const runConfirmation = async () => {
+    if (!confirmation) return;
+    setConfirmation(null);
     try {
-      const report = await deleteAssets([...selected]);
-      clearSelection();
-      setNotice({
-        imported: 0,
-        duplicates: 0,
-        failed: report.orphanedFiles.map((path) => ({
-          path,
-          reason: "row deleted, but the file could not be unlinked",
-        })),
-        deleted: report.deleted,
-        dismissed: report.dismissed,
-        bytesFreed: report.bytesFreed,
-      });
-      await refresh();
-      await refreshBoards();
+      await confirmation.run();
     } catch (e) {
       setError(String(e));
     }
   };
 
-  const deleteViewedAsset = async () => {
-    if (!viewing) return;
-    const fromSource = Boolean(viewing.remoteUrl || viewing.sourceUrl);
-    const confirmed = window.confirm(
-      `Permanently delete this reference?\n\n` +
-        `Its stored file and thumbnail will be erased from your library, and it ` +
-        `will be removed from every board.\n\nYour original file on disk is not ` +
-        `touched. This cannot be undone.` +
-        (fromSource
-          ? `\n\nIt came from a link or from X, so it will also be kept out of ` +
-            `future syncs. You can undo that under Dismissed in the sidebar.`
-          : ""),
-    );
-    if (!confirmed) return;
+  const openConnection = () => {
+    setConnectError(null);
+    setConnectOpen(true);
+  };
 
+  const closeConnection = () => {
+    setConnectOpen(false);
+    setAuthTokenInput("");
+    setCt0Input("");
+  };
+
+  const openSync = () => {
+    if (!xState?.connected) { openConnection(); return; }
+    setSyncError(null);
+    setSyncOpen(true);
+    if (folders.length || foldersLoading) return;
+    setFoldersLoading(true);
+    setFoldersError(null);
+    (DEMO_MODE
+      ? Promise.resolve(["a16z", "Design references", "Future of media"])
+      : xFolders())
+      .then(setFolders)
+      .catch((e) => setFoldersError(String(e)))
+      .finally(() => setFoldersLoading(false));
+  };
+
+  const openLinkDialog = () => {
+    setLinkError(null);
+    setLinkOpen(true);
+  };
+
+  const openStorageFolder = async (folder: "x" | "screenshots") => {
     try {
-      // Close first so WebView2 releases a local video file before Rust unlinks
-      // it on Windows. Linked videos stop their range requests here too.
-      await closeViewer();
-      const report = await deleteAssets([viewing.id]);
-      setNotice({
-        imported: 0,
-        duplicates: 0,
-        failed: report.orphanedFiles.map((path) => ({
-          path,
-          reason: "row deleted, but the file could not be unlinked",
-        })),
-        deleted: report.deleted,
-        dismissed: report.dismissed,
-        bytesFreed: report.bytesFreed,
-      });
-      await refresh();
-      await refreshBoards();
+      const separator = root.includes("\\") ? "\\" : "/";
+      await openPath(folder === "x" ? await xDownloadsFolder() : `${root}${separator}Screenshots`);
     } catch (e) {
-      setError(String(e));
+      setError(`Could not open the folder: ${String(e)}`);
     }
   };
 
   const activeColorQuery = normalizedColorQuery(searchFilter);
-
-  const heading = useMemo(() => {
-    if (showDismissed) {
-      return `${dismissed.length} kept out of sync`;
-    }
-    if (loading) return "Loading library…";
-    if (importingCount !== null) {
-      return `Importing ${importingCount} file${importingCount === 1 ? "" : "s"}…`;
-    }
-    if (activeBoard) {
-      return `${sortedAssets.length} on ${activeBoard.name}`;
-    }
-    if (searchFilter) {
-      return activeColorQuery
-        ? `${sortedAssets.length} matching ${activeColorQuery}`
-        : `${sortedAssets.length} matching “${searchFilter}”`;
-    }
-    return `${sortedAssets.length} reference${sortedAssets.length === 1 ? "" : "s"}`;
-  }, [
-    loading,
-    importingCount,
-    activeBoard,
-    activeColorQuery,
-    searchFilter,
-    sortedAssets.length,
-    showDismissed,
-    dismissed.length,
-  ]);
+  const referenceCount = sortedAssets.length;
+  const viewTitle = showDismissed ? "Dismissed" : activeBoard?.name ?? "All references";
+  const heading = showDismissed ? `${dismissed.length} kept out of sync`
+    : loading ? (searchFilter ? "Searching…" : "Loading…")
+    : `${referenceCount.toLocaleString()} ${searchFilter ? (referenceCount === 1 ? "match" : "matches") : (referenceCount === 1 ? "reference" : "references")}`;
+  const operation = importingCount !== null
+    ? `Importing ${importingCount} file${importingCount === 1 ? "" : "s"}…`
+    : addingLinks ? "Adding links…"
+    : syncing ? "Syncing X bookmarks…"
+    : downloading.size ? `Downloading ${downloading.size}…`
+    : null;
+  const activeSort = SORT_OPTIONS.find((option) => option.key === sortKey)!;
+  const viewerIndex = viewing ? sortedAssets.findIndex((asset) => asset.id === viewing.id) : -1;
+  const syncDatesInvalid = Boolean(syncFrom && syncTo && syncFrom > syncTo);
+  const showOpenboard = async (ids: number[]) => {
+    if (openboardBusy) return;
+    viewerVideo.current?.pause();
+    setOpenboardTargets(ids);
+    setOpenboardBusy(true);
+    setOpenboardConnection(null);
+    setOpenboardError(null);
+    setOpenboardMessage(null);
+    try {
+      const status = await openboardStatus();
+      setOpenboardConnection(status);
+      setOpenboardPort(status.port);
+      if (status.connected) {
+        const boards = await openboardBoards();
+        setOpenboardList(boards);
+        setOpenboardChoice(boards[0]?.id ?? "");
+      }
+    } catch (e) { setOpenboardError(String(e)); }
+    finally { setOpenboardBusy(false); }
+  };
+  const connectOpenboard = async () => {
+    if (openboardBusy) return;
+    setOpenboardBusy(true); setOpenboardError(null);
+    try {
+      const status = await pairOpenboard(openboardCode, openboardPort);
+      setOpenboardConnection(status); setOpenboardCode("");
+      const boards = await openboardBoards();
+      setOpenboardList(boards); setOpenboardChoice(boards[0]?.id ?? "");
+    } catch (e) { setOpenboardError(String(e)); }
+    finally { setOpenboardBusy(false); }
+  };
+  const sendOpenboard = async () => {
+    if (!openboardTargets?.length || !openboardChoice || openboardBusy) return;
+    setOpenboardBusy(true); setOpenboardError(null);
+    try {
+      const report = await sendToOpenboard(openboardTargets, openboardChoice, openboardCopy);
+      setOpenboardMessage(`${report.added} added to “${report.boardTitle}”${report.duplicates ? `; ${report.duplicates} already there` : ""}.`);
+    } catch (e) { setOpenboardError(String(e)); }
+    finally { setOpenboardBusy(false); }
+  };
+  const xConnectionLabel = xChecking ? "Checking…" : xState?.connected ? "Connected" : "Connect account";
 
   return (
     <div className={`app${dragging ? " app--dragging" : ""}`}>
-      {mobileNavOpen && (
-        <button
-          type="button"
-          className="railScrim"
-          aria-label="Close navigation"
-          onClick={() => setMobileNavOpen(false)}
-        />
-      )}
-      <aside
-        className={`rail${mobileNavOpen ? " rail--open" : ""}`}
-        aria-label="Library navigation"
-      >
-        <div className="rail__brand">Burrow</div>
-        <button
-          type="button"
-          className="rail__close"
-          aria-label="Close navigation"
-          onClick={() => setMobileNavOpen(false)}
-        >
-          ×
-        </button>
+      <aside className="rail" id="library-navigation" aria-label="Library navigation">
+        <div className="rail__brand">
+          <img src={burrowMark} alt="" width={32} height={32} />
+          <span>Burrow</span>
+        </div>
 
-        <button
-          type="button"
-          className={`rail__item${
-            activeBoardId === null && !showDismissed ? " rail__item--active" : ""
-          }`}
-          onClick={() => showBoard(null)}
-        >
-          <span className="rail__name">All references</span>
-        </button>
-
-        {/* Deliberately always visible, not only when non-empty. A rule that
-            silently withholds sync results has to be findable before you know
-            to go looking for it. */}
-        <button
-          type="button"
-          className={`rail__item${showDismissed ? " rail__item--active" : ""}`}
-          onClick={() => void openDismissed()}
-          title="References you deleted, which sync will not offer again"
-        >
-          <span className="rail__name">Dismissed</span>
-        </button>
-
-        <div className="rail__heading">Boards</div>
-
-        {boards.length === 0 && (
-          <p className="rail__empty">
-            Select references, then group them into a named board.
-          </p>
-        )}
-
-        {boards.map((board) => (
-          <div
-            key={board.id}
-            className={`rail__row${board.id === activeBoardId ? " rail__item--active" : ""}`}
-          >
-            <button
-              type="button"
-              className="rail__item rail__item--board"
-              onClick={() => showBoard(board.id)}
-            >
-              {board.coverThumbPath ? (
-                <img
-                  className="rail__cover"
-                  src={thumbUrl({ thumbPath: board.coverThumbPath } as Asset)}
-                  alt=""
-                />
-              ) : (
-                <span className="rail__cover rail__cover--empty" />
-              )}
-              <span className="rail__name">{board.name}</span>
-              <span className="rail__count">{board.itemCount}</span>
+        <div className="rail__scroll">
+          <nav className="rail__nav" aria-label="Library">
+            <button type="button" className={`rail__item${activeBoardId === null && !showDismissed ? " rail__item--active" : ""}`}
+              aria-current={activeBoardId === null && !showDismissed ? "page" : undefined} onClick={() => showBoard(null)}>
+              <Icon name="stack" />
+              <span className="rail__name">All references</span>
             </button>
-            <div className="rail__actions">
-              <button
-                type="button"
-                title="Rename"
-                onClick={async () => {
-                  const name = window.prompt("Rename board", board.name);
-                  if (!name?.trim()) return;
-                  await renameBoard(board.id, name);
-                  await refreshBoards();
-                }}
-              >
-                ✎
-              </button>
-              <button
-                type="button"
-                title="Delete board (references are kept)"
-                onClick={async () => {
-                  if (
-                    !window.confirm(
-                      `Delete the board "${board.name}"?\n\nThe ${board.itemCount} reference(s) on it stay in your library.`,
-                    )
-                  )
-                    return;
-                  await deleteBoard(board.id);
-                  if (activeBoardId === board.id) setActiveBoardId(null);
-                  await refreshBoards();
-                }}
-              >
-                ×
-              </button>
-            </div>
-          </div>
-        ))}
-
-        {/* Where the library actually lives. Worth a permanent line: it is the
-            folder to back up, and it is not somewhere anyone would guess. */}
-        {root && (
-          <div className="rail__foot">
-            <button
-              type="button"
-              className="rail__folderButton"
-              onClick={async () => {
-                try {
-                  await openPath(await xDownloadsFolder());
-                } catch (error) {
-                  window.alert(`Could not open the X video folder: ${String(error)}`);
-                }
-              }}
-            >
-              Open X video files
+            <button type="button" className={`rail__item${showDismissed ? " rail__item--active" : ""}`}
+              aria-current={showDismissed ? "page" : undefined} onClick={() => void openDismissed()}>
+              <Icon name="archive" />
+              <span className="rail__name">Dismissed</span>
             </button>
-            <span className="rail__path" title={root}>
-              {root}
-            </span>
+          </nav>
+
+          <div className="rail__heading">
+            <h2 id="boards-heading">Boards</h2>
+            <button type="button" className="iconButton" aria-label="New board" title="New board"
+              onClick={() => editBoard({ kind: "create", assetIds: [] })}>
+              <Icon name="plus" size={16} />
+            </button>
           </div>
-        )}
+          <nav className="rail__nav" aria-labelledby="boards-heading">
+            {boards.length === 0 && <p className="rail__empty">Create a board to group references for a project.</p>}
+            {boards.map((board) => {
+              const active = !showDismissed && activeBoardId === board.id;
+              return (
+                <button type="button" className={`rail__item rail__item--board${active ? " rail__item--active" : ""}`}
+                  key={board.id} aria-current={active ? "page" : undefined} title={board.name} onClick={() => showBoard(board.id)}>
+                  {board.coverThumbPath ? (
+                    <img className="rail__cover" src={thumbUrl({ thumbPath: board.coverThumbPath } as Asset)} alt="" loading="lazy" />
+                  ) : (
+                    <span className="rail__cover rail__cover--empty"><Icon name="folder" size={14} /></span>
+                  )}
+                  <span className="rail__name">{board.name}</span>
+                  <span className="rail__count">{board.itemCount.toLocaleString()}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        <div className="rail__foot">
+          <button type="button" className="button button--quiet rail__openboard" disabled={openboardBusy} onClick={() => void showOpenboard([])}>
+            <Icon name="external" size={16} /> Openboard
+          </button>
+          <div className="rail__x">
+            <button type="button" className="rail__xStatus" aria-haspopup="dialog"
+              title="Manage X connection" onClick={openConnection}>
+              <span className="rail__xIcon"><Icon name="x" size={15} /></span>
+              <span className="rail__xText">
+                <strong>X bookmarks</strong>
+                <small><i className={xState?.connected ? "is-connected" : ""} />{xConnectionLabel}</small>
+              </span>
+            </button>
+            <button type="button" className="button button--quiet rail__sync" aria-label="Sync X bookmarks"
+              title={xState?.connected ? "Sync X bookmarks" : "Connect X to sync bookmarks"}
+              disabled={!xState?.connected || xChecking} onClick={openSync}>
+              <Icon name="sync" size={15} /> Sync
+            </button>
+          </div>
+          <div className="rail__utilities">
+            {root && (
+              <Popover label="Open file locations" align="start" position="above" buttonClass="button button--quiet rail__files"
+                trigger={<><Icon name="folder" size={17} /><span>Files</span><Icon name="chevron" size={13} /></>}>
+                {(close) => <>
+                  <button type="button" className="popover__option" onClick={() => { close(); void openStorageFolder("screenshots"); }}>
+                    <Icon name="camera" size={16} /> Screenshots <Icon name="external" size={14} />
+                  </button>
+                  <button type="button" className="popover__option" onClick={() => { close(); void openStorageFolder("x"); }}>
+                    <Icon name="download" size={16} /> X downloads <Icon name="external" size={14} />
+                  </button>
+                  <div className="popover__location">
+                    <strong>Library location</strong>
+                    <span title={root}>{root}</span>
+                  </div>
+                </>}
+              </Popover>
+            )}
+            <span className="rail__utilitiesSpacer" />
+            <button type="button" className="iconButton" title="Keyboard shortcuts" aria-label="Keyboard shortcuts"
+              aria-haspopup="dialog" onClick={() => { setShortcutsOpen(true); }}>
+              <Icon name="keyboard" />
+            </button>
+            <button type="button" className="iconButton"
+              onClick={() => setTheme((current) => current === "light" ? "dark" : "light")}
+              aria-label={theme === "light" ? "Switch to dark mode" : "Switch to light mode"}
+              title={theme === "light" ? "Switch to dark mode" : "Switch to light mode"}>
+              <Icon name={theme === "light" ? "moon" : "sun"} />
+            </button>
+          </div>
+        </div>
       </aside>
 
-      <div className="main">
+      <main className={`main${selected.size ? " main--selecting" : ""}`} aria-label="Reference library">
         <header className="bar">
-          <button
-            type="button"
-            className="mobileNavToggle"
-            aria-label="Open navigation"
-            aria-expanded={mobileNavOpen}
-            onClick={() => setMobileNavOpen(true)}
-          >
-            ☰
-          </button>
-          <div className="bar__identity">
-            <h1>
-              {showDismissed ? "Dismissed" : activeBoard ? activeBoard.name : "Burrow"}
-            </h1>
-            <span className="bar__count">{heading}</span>
-          </div>
-
-          <div className="bar__actions">
-            {!showDismissed && (
-              <button type="button" className="bar__sync" onClick={() => void pickMedia()}>
-                Add files
-              </button>
+          <div className="bar__heading">
+            <div className="bar__identity">
+              <h1 title={viewTitle}>{viewTitle}</h1>
+              <span className="bar__count" aria-live="polite">{heading}</span>
+            </div>
+            {activeBoard && !showDismissed && (
+              <Popover label="Board options" align="start" buttonClass="iconButton" trigger={<Icon name="more" />}>
+                {(close) => <>
+                  <button type="button" className="popover__option" onClick={() => { close(); editBoard({ kind: "rename", board: activeBoard }); }}>
+                    <Icon name="edit" size={16} /> Rename board
+                  </button>
+                  <button type="button" className="popover__option popover__option--danger" onClick={() => { close(); askDeleteBoard(activeBoard); }}>
+                    <Icon name="trash" size={16} /> Delete board…
+                  </button>
+                </>}
+              </Popover>
             )}
             {!showDismissed && (
-              <label className="bar__sourceFilter">
-                <span>Show</span>
-                <select
-                  value={sourceFilter}
-                  onChange={(event) => {
-                    setSourceFilter(event.target.value as SourceFilter);
-                    clearSelection();
-                  }}
-                  aria-label="Filter references by source"
-                >
-                  <option value="all">All sources</option>
-                  <option value="local">My files</option>
-                  <option value="x">Synced from X</option>
-                  <option value="links">Other links</option>
-                </select>
-              </label>
-            )}
-            {!showDismissed && (
-              <div
-                className="bar__sort"
-                title={
-                  sortKey === "xSaved"
-                    ? "X provides saved order, but not the exact date or time you bookmarked a post."
-                    : "Sort the references in this view"
-                }
-              >
-                <label>
-                  <span>Sort</span>
-                  <select
-                    value={sortKey}
-                    onChange={(event) => {
-                      const next = event.target.value as SortKey;
-                      setSortKey(next);
-                      setSortDirection(defaultDirection(next));
-                    }}
-                    aria-label="Sort references by"
-                  >
-                    <option value="added">Date added to Burrow</option>
-                    <option value="name">Name</option>
-                    <option value="posted">Date posted on X</option>
-                    <option value="xSaved">Saved on X (order)</option>
-                    <option value="kind">Type</option>
-                    <option value="size">File size</option>
-                    <option value="duration">Video duration</option>
-                  </select>
-                </label>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setSortDirection((value) => (value === "asc" ? "desc" : "asc"))
-                  }
-                  aria-label={`Reverse sort: currently ${directionLabel(sortKey, sortDirection)}`}
-                  title="Reverse sort order"
-                >
-                  {directionLabel(sortKey, sortDirection)} {sortDirection === "asc" ? "↑" : "↓"}
+              <div className="bar__actions">
+                <button type="button" className="button bar__addLink" aria-label="Add link" aria-haspopup="dialog"
+                  title="Add link" disabled={addingLinks} onClick={openLinkDialog}>
+                  <Icon name="link" /><span>Add link</span>
+                </button>
+                <button type="button" className="button button--primary bar__addFiles" aria-label="Add files"
+                  title="Add files" disabled={importingCount !== null} onClick={() => void pickMedia()}>
+                  <Icon name="plus" /><span>Add files</span>
                 </button>
               </div>
             )}
-            <span
-              className={`bar__xdot${xState?.connected ? " bar__xdot--on" : ""}`}
-              title={
-                xChecking
-                  ? "Checking X connection…"
-                  : (xState?.detail ?? "Not connected to X")
-              }
-              aria-hidden="true"
-            />
-            <button
-              type="button"
-              className="bar__sync"
-              onClick={() => setConnectOpen((v) => !v)}
-            >
-              {xState?.connected ? "X connected" : "Connect X"}
-            </button>
-            <button
-              type="button"
-              className="bar__sync"
-              disabled={syncing || !xState?.connected}
-              title={
-                xState?.connected
-                  ? "Choose what to pull from your bookmarks"
-                  : "Connect your X account first"
-              }
-              onClick={() => {
-                const next = !syncOpen;
-                setSyncOpen(next);
-                // Folder names cost a round trip to X, so only fetch them when
-                // the panel is actually opened.
-                if (next && folders.length === 0 && !foldersLoading) {
-                  setFoldersLoading(true);
-                  setFoldersError(null);
-                  (DEMO_MODE
-                    ? new Promise<string[]>((resolve) =>
-                        window.setTimeout(
-                          () => resolve(["a16z", "Design references", "Future of media"]),
-                          650,
-                        ),
-                      )
-                    : xFolders())
-                    .then(setFolders)
-                    .catch((e) => setFoldersError(String(e)))
-                    .finally(() => setFoldersLoading(false));
-                }
-              }}
-              aria-expanded={syncOpen}
-            >
-              {syncing
-                ? `Syncing ${syncBatch}…`
-                : `Sync from X · ${syncDownload ? "full media" : "thumbnails"}`}
-            </button>
-            <button
-              type="button"
-              className="bar__theme"
-              onClick={() => setTheme((current) => (current === "light" ? "dark" : "light"))}
-              aria-label={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
-              title={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
-            >
-              {theme === "light" ? "Dark" : "Light"}
-            </button>
           </div>
-
-          <form
-            className="bar__link"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void runAddLinks(urlsIn(linkInput));
-            }}
-          >
-            <input
-              type="url"
-              value={linkInput}
-              onChange={(e) => setLinkInput(e.target.value)}
-              placeholder="Paste a link…"
-              aria-label="Add a reference from a URL"
-              spellCheck={false}
-            />
-            <button type="submit" disabled={addingLinks || !urlsIn(linkInput).length}>
-              {addingLinks ? "Adding…" : "Add link"}
-            </button>
-          </form>
-
-          <form
-            className="bar__search"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const query = searchQuery.trim();
-              if (!query) return;
-              // Search spans the whole library. A valid hex colour is routed
-              // through perceptual palette matching by the same backend query.
-              setActiveBoardId(null);
-              setSearchFilter(query);
-              clearSelection();
-            }}
-          >
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search names, notes, sources, or #colour…"
-              aria-label="Search references"
-              spellCheck={false}
-            />
-            <button type="submit" disabled={!searchQuery.trim()}>Find</button>
-            {searchFilter && (
-              <button
-                type="button"
-                className="bar__clear"
-                onClick={() => {
-                  setSearchFilter(null);
-                  setSearchQuery("");
-                }}
-              >
-                Clear
-              </button>
-            )}
-          </form>
+          {!showDismissed && (
+            <div className="bar__tools">
+              <form className="search" role="search" onSubmit={(event) => { event.preventDefault(); applySearch(searchQuery); }}>
+                {activeColorQuery
+                  ? <span className="search__colour" title={activeColorQuery} style={{ background: activeColorQuery }} />
+                  : <Icon name="search" size={18} />}
+                <input ref={searchInput} type="search" value={searchQuery} spellCheck={false}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  placeholder={activeBoard ? "Search this board…" : "Search names, notes, links or #hex…"}
+                  aria-label={activeBoard ? "Search this board" : "Search library"} aria-keyshortcuts="Control+K Meta+K" />
+                {searchQuery ? (
+                  <button type="button" className="iconButton" title="Clear search" aria-label="Clear search"
+                    onClick={() => { setSearchQuery(""); applySearch(""); searchInput.current?.focus(); }}>
+                    <Icon name="close" size={15} />
+                  </button>
+                ) : <kbd className="search__hint">Ctrl K</kbd>}
+              </form>
+              <label className="bar__source" title="Filter by source">
+                <select value={sourceFilter} aria-label="Filter references by source" onChange={(event) => {
+                  setSourceFilter(event.target.value as SourceFilter);
+                  clearSelection();
+                }}>
+                  <option value="all">All sources</option>
+                  <option value="local">My files</option>
+                  <option value="x">From X</option>
+                  <option value="links">Other links</option>
+                </select>
+              </label>
+              <Popover label={`Sort references: ${activeSort.label}, ${directionLabel(sortKey, sortDirection)}`} buttonClass="button bar__sort"
+                trigger={<><Icon name="sort" size={17} /><span>Sort</span><Icon name={sortDirection === "asc" ? "arrowUp" : "arrowDown"} size={14} /></>}>
+                {(close) => <>
+                  <p className="popover__heading">Sort by</p>
+                  <div role="group" aria-label="Sort by">
+                    {SORT_OPTIONS.map(({ key, label }) => (
+                      <button key={key} type="button" className="popover__option" aria-pressed={sortKey === key} onClick={() => {
+                        if (sortKey !== key) { setSortKey(key); setSortDirection(defaultDirection(key)); }
+                        close();
+                      }}>
+                        <span>{label}</span>{sortKey === key && <Icon name="check" size={16} />}
+                      </button>
+                    ))}
+                  </div>
+                  {sortKey === "xSaved" && <p className="popover__hint">X provides the order of your bookmarks.</p>}
+                  <div className="popover__divider" />
+                  <button type="button" className="popover__option" onClick={() => setSortDirection((value) => value === "asc" ? "desc" : "asc")}
+                    aria-label={`Reverse sort order: ${directionLabel(sortKey, sortDirection)}`}>
+                    <span>{directionLabel(sortKey, sortDirection)}</span>
+                    <Icon name={sortDirection === "asc" ? "arrowUp" : "arrowDown"} size={16} />
+                  </button>
+                </>}
+              </Popover>
+              <div className="viewSwitch" role="group" aria-label="Library layout">
+                <button type="button" className="iconButton" aria-label="Gallery view" title="Gallery view"
+                  aria-pressed={viewLayout === "grid"} onClick={() => setViewLayout("grid")}><Icon name="grid" size={16} /></button>
+                <button type="button" className="iconButton" aria-label="List view" title="List view"
+                  aria-pressed={viewLayout === "list"} onClick={() => setViewLayout("list")}><Icon name="list" size={18} /></button>
+              </div>
+            </div>
+          )}
+          {operation && <div className="operation" role="status"><span className="spinner" />{operation}</div>}
         </header>
 
-        {connectOpen && (
-          <div className="connect">
-            <div className="connect__head">
-              <strong>{DEMO_MODE ? "Connect X · demo" : "Connect your X account"}</strong>
-              <span
-                className={xState?.connected ? "connect__ok" : "connect__bad"}
-              >
-                {xChecking
-                  ? "checking…"
-                  : xState?.connected
-                    ? `connected — ${xState.detail}`
-                    : (xState?.detail ?? "not connected")}
-              </span>
-            </div>
-
-            {DEMO_MODE ? (
-              <>
-                <ol className="connect__steps">
-                  <li>Choose the demo account prepared for this recording.</li>
-                  <li>Burrow will show the same connection and sync flow without contacting X.</li>
-                </ol>
-                <div className="connect__fields">
-                  <label>
-                    <span>Demo account</span>
-                    <input value="@a16z-demo" readOnly aria-label="Demo X account" />
-                  </label>
-                  <button
-                    type="button"
-                    className="sync__go"
-                    onClick={() => void connectX()}
-                    disabled={xChecking}
-                  >
-                    {xChecking ? "Connecting…" : "Connect demo account"}
-                  </button>
-                </div>
-                <p className="connect__note">
-                  Demo mode is local-only. No X credentials are used and no request is sent.
-                </p>
-              </>
-            ) : (
-              <>
-                <ol className="connect__steps">
-                  <li>Open <code>x.com</code> in your browser, signed in.</li>
-                  <li>Press <kbd>F12</kbd>, then open the <b>Application</b> tab.</li>
-                  <li>In the sidebar choose <b>Cookies &rarr; https://x.com</b>.</li>
-                  <li>
-                    Find <code>auth_token</code> and <code>ct0</code> and copy each
-                    value into the boxes below.
-                  </li>
-                </ol>
-
-                <div className="connect__fields">
-                  <label>
-                    <span>auth_token</span>
-                    <input
-                      type="password"
-                      value={authTokenInput}
-                      onChange={(e) => setAuthTokenInput(e.target.value)}
-                      placeholder="40 characters"
-                      spellCheck={false}
-                      autoComplete="off"
-                    />
-                  </label>
-                  <label>
-                    <span>ct0</span>
-                    <input
-                      type="password"
-                      value={ct0Input}
-                      onChange={(e) => setCt0Input(e.target.value)}
-                      placeholder="160 characters"
-                      spellCheck={false}
-                      autoComplete="off"
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    className="sync__go"
-                    onClick={() => void connectX()}
-                    disabled={xChecking || !authTokenInput.trim() || !ct0Input.trim()}
-                  >
-                    {xChecking ? "Checking…" : "Connect"}
-                  </button>
-                  {xState?.hasSession && (
-                    <button type="button" onClick={() => void disconnectX()}>
-                      Disconnect
-                    </button>
-                  )}
-                </div>
-
-                <p className="connect__note">
-                  These are stored only on this PC, in your library folder, and are
-                  sent nowhere except x.com. They are as powerful as your password,
-                  so do not share them. X expires them every few weeks &mdash; when
-                  Sync starts failing, paste fresh ones here.
-                </p>
-              </>
-            )}
-          </div>
-        )}
-
-        {syncOpen && (
-          <div className="sync">
-            <label>
-              <span>From</span>
-              <select value={syncFolder} onChange={(e) => setSyncFolder(e.target.value)}>
-                <option value="">All bookmarks</option>
-                {folders.map((f) => (
-                  <option key={f} value={f}>
-                    {f}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <label>
-              <span>Media</span>
-              <select
-                value={syncKinds}
-                onChange={(e) => setSyncKinds(e.target.value as SyncKinds)}
-              >
-                <option value="all">Images and video</option>
-                <option value="images">Images only</option>
-                <option value="videos">Video only</option>
-              </select>
-            </label>
-
-            <label>
-              <span>Fetch</span>
-              <select
-                value={syncDownload ? "download" : "link"}
-                onChange={(e) => setSyncDownload(e.target.value === "download")}
-              >
-                <option value="link">Thumbnails only (fast)</option>
-                <option value="download">Full media (slow, large)</option>
-              </select>
-            </label>
-
-            <label>
-              <span>Posted after</span>
-              <input type="date" value={syncFrom} onChange={(e) => setSyncFrom(e.target.value)} />
-            </label>
-
-            <label>
-              <span>and before</span>
-              <input type="date" value={syncTo} onChange={(e) => setSyncTo(e.target.value)} />
-            </label>
-
-            {/* A preset menu answers the common case and the box answers the
-                rest. Either alone is what made a 1500-item bookmark list feel
-                permanently truncated. */}
-            <label>
-              <span>How many</span>
-              <select
-                value={
-                  // 0 is the same request as picking "Everything", so the menu
-                  // has to say so — otherwise choosing Everything and typing 0
-                  // leave the control reading two different things.
-                  syncBatch === 0
-                    ? "all"
-                    : SYNC_BATCH_OPTIONS.includes(syncBatch as never)
-                      ? syncBatch
-                      : "custom"
-                }
-                onChange={(e) => {
-                  const v = e.target.value;
-                  if (v === "all") setSyncBatch(0);
-                  else if (v !== "custom") setSyncBatch(Number(v));
-                }}
-              >
-                {SYNC_BATCH_OPTIONS.map((n) => (
-                  <option key={n} value={n}>
-                    {n} items
-                  </option>
-                ))}
-                <option value="all">Everything</option>
-                <option value="custom">Custom…</option>
-              </select>
-            </label>
-
-            <label>
-              <span>{syncBatch === 0 ? "All of them" : "Exactly"}</span>
-              <input
-                type="number"
-                min={0}
-                max={MAX_SYNC_BATCH}
-                step={1}
-                value={syncBatch}
-                aria-label="Number of items to sync, 0 for everything"
-                title="0 syncs everything it can reach"
-                onChange={(e) => {
-                  // Clamped here rather than only in Rust so the field cannot
-                  // display a number the sync will silently not honour.
-                  const n = Number(e.target.value);
-                  if (Number.isFinite(n)) {
-                    setSyncBatch(Math.max(0, Math.min(MAX_SYNC_BATCH, Math.floor(n))));
-                  }
-                }}
-              />
-            </label>
-
-            <button type="button" className="sync__go" onClick={() => void runSync()} disabled={syncing}>
-              {syncing ? "Syncing…" : "Start sync"}
-            </button>
-
-            <p className="sync__note">
-              Videos take roughly 26s each; images are near-instant. Dates are
-              when the post was made, not when you bookmarked it.
-              {foldersLoading && " Loading folders…"}
-              {foldersError && (
-                <>
-                  {" "}
-                  Folder list unavailable, so only <b>All bookmarks</b> is
-                  offered — bookmark folders are an X Premium feature. Syncing
-                  everything still works.
-                </>
-              )}
-            </p>
-          </div>
-        )}
-
-        {activeColorQuery && (
-          <div className="filter">
-            <span className="filter__chip" style={{ background: activeColorQuery }} />
-            <span>
-              within {COLOR_TOLERANCE} OkLab of <code>{activeColorQuery}</code>
-            </span>
-          </div>
-        )}
-
-        {error && (
-          <div className="banner banner--error">
-            <strong>Something went wrong.</strong> {error}
+        {error && !viewing && (
+          <div className="banner banner--error" role="alert">
+            <Icon name="warning" size={16} /> <span>{error}</span>
+            <button type="button" className="iconButton banner__dismiss" onClick={() => setError(null)}
+              aria-label="Dismiss error" title="Dismiss error"><Icon name="close" size={15} /></button>
           </div>
         )}
 
         {notice && (
-          <div className="banner">
-            {notice.captured ? (
+          <div className="banner" role="status">
+            {notice.clipped ? (
+              <>
+                Clip saved: <strong>{notice.clipped}</strong>
+              </>
+            ) : notice.captured ? (
               <>
                 Snapshot saved: <strong>{notice.captured}</strong>
                 {notice.duplicates > 0 && <> · already in library</>}
@@ -1821,11 +1985,11 @@ export default function App() {
             {notice.failed.length > 0 && <> · {notice.failed.length} failed</>}
             <button
               type="button"
-              className="banner__dismiss"
+              className="iconButton banner__dismiss"
               onClick={() => setNotice(null)}
               aria-label="Dismiss"
             >
-              ×
+              <Icon name="close" size={15} />
             </button>
             {notice.failed.length > 0 && (
               <ul className="banner__failures">
@@ -1839,325 +2003,260 @@ export default function App() {
           </div>
         )}
 
-        {(importingCount !== null || syncing) && <div className="progress" />}
-
         {showDismissed ? (
           <section className="dismissed">
-            <p className="dismissed__lede">
-              These were deleted on purpose, so syncing from X will not offer
-              them again. Allowing one back does not restore it — it just lets
-              the next sync pick it up.
-            </p>
+            <p className="dismissed__lede">References you delete from a link or from X stay out of future syncs. Allow one again to make it eligible for the next sync.</p>
             {dismissed.length === 0 ? (
-              <p className="empty__detail">
-                Nothing is being skipped. Deleting a reference that came from a
-                link or from X will add it here.
-              </p>
+              <div className="dismissed__empty"><Icon name="archive" size={22} /><div><strong>Nothing dismissed</strong><p>Linked references you delete will appear here.</p></div></div>
             ) : (
               <>
                 <div className="dismissed__bar">
-                  <span>
-                    {dismissed.length} skipped
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (
-                        window.confirm(
-                          `Allow all ${dismissed.length} back?\n\nThe next sync will offer them again.`,
-                        )
-                      )
-                        void allowAgain([]);
-                    }}
-                  >
-                    Allow all again
-                  </button>
+                  <span>{dismissed.length} reference{dismissed.length === 1 ? "" : "s"}</span>
+                  <button type="button" className="button" onClick={() => setConfirmation({
+                    title: "Allow all references again?",
+                    detail: `Future syncs may pick up these ${dismissed.length} references again.`,
+                    action: "Allow all",
+                    run: () => allowAgain([]),
+                  })}>Allow all again</button>
                 </div>
                 <ul className="dismissed__list">
-                  {dismissed.map((d) => (
-                    <li className="dismissed__row" key={d.remoteUrl}>
+                  {dismissed.map((item) => (
+                    <li className="dismissed__row" key={item.remoteUrl}>
+                      <Icon name="link" />
                       <span className="dismissed__text">
-                        <span className="dismissed__title">
-                          {d.title ?? d.pageUrl ?? "Untitled reference"}
-                        </span>
-                        <span className="dismissed__url">{d.remoteUrl}</span>
+                        <span className="dismissed__title">{item.title ?? item.pageUrl ?? "Untitled reference"}</span>
+                        <span className="dismissed__url">{item.pageUrl ?? item.remoteUrl}</span>
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => void allowAgain([d.remoteUrl])}
-                      >
-                        Allow again
-                      </button>
+                      <button type="button" className="button" onClick={() => void allowAgain([item.remoteUrl])}>Allow again</button>
                     </li>
                   ))}
                 </ul>
               </>
             )}
           </section>
-        ) : !loading && sortedAssets.length === 0 ? (
-          <div className="empty">
-            <p className="empty__headline">
-              {assets.length > 0 && sourceFilter !== "all"
-                ? "Nothing from this source is in this view."
-                : activeBoard
-                ? "This board is empty."
-                : searchFilter
-                  ? activeColorQuery
-                    ? "Nothing matches that colour."
-                    : `No references match “${searchFilter}”.`
-                  : "Drop images or video here, or paste a link."}
-            </p>
-            <p className="empty__detail">
-              {assets.length > 0 && sourceFilter !== "all"
-                ? "Choose another source above, or add something new."
-                : activeBoard
-                ? "Go to All references, select some tiles, and add them here."
-                : searchFilter
-                  ? activeColorQuery
-                    ? "Try a different hue — the tolerance is deliberately tight."
-                    : "Search checks names, notes, sources, file types, and other reference details. Try a shorter fragment."
-                  : "Drag files or folders from Explorer, or paste a YouTube, Spotify, Apple Music, or media link. Linked references store a thumbnail and open back to their source."}
-            </p>
-            {!activeBoard && !searchFilter && (
-              <button type="button" className="empty__picker" onClick={() => void pickMedia()}>
-                {DEMO_MODE ? "Choose demo files…" : "Choose images or video…"}
-              </button>
-            )}
-            {root && !searchFilter && !activeBoard && (
-              <code className="empty__path">{root}</code>
-            )}
+        ) : loading ? (
+          <div className={`grid${viewLayout === "list" ? " grid--list" : ""}`} aria-hidden="true">
+            {Array.from({ length: 6 }, (_, i) => <div className="skeleton" key={i}><span /><span /></div>)}
           </div>
+        ) : !referenceCount ? (
+          <section className="empty">
+            <div className="empty__mark"><Icon name={searchFilter ? "search" : activeBoard ? "folder" : "stack"} size={28} /></div>
+            <h2>{searchFilter ? "No matching references" : sourceFilter !== "all" ? "No references from this source" : activeBoard ? "This board is empty" : "Start your reference library"}</h2>
+            <p>{searchFilter
+              ? activeColorQuery ? "Try a nearby shade or clear your colour search." : "Try a shorter name, a different word, or a hex colour."
+              : sourceFilter !== "all" ? "Show all sources to see the rest of this view."
+              : activeBoard ? "Select references in your library, then choose Add to board."
+              : "Drop images, videos, or a folder here. You can also paste a link to save a reference."}</p>
+            <div className="empty__actions">
+              {searchFilter ? (
+                <button type="button" className="button" onClick={() => { setSearchQuery(""); applySearch(""); }}>Clear search</button>
+              ) : sourceFilter !== "all" ? (
+                <button type="button" className="button" onClick={() => setSourceFilter("all")}>Show all sources</button>
+              ) : activeBoard ? (
+                <button type="button" className="button" onClick={() => showBoard(null)}>Browse library</button>
+              ) : (
+                <>
+                  <button type="button" className="button button--primary" disabled={importingCount !== null} onClick={() => void pickMedia()}><Icon name="plus" /> Add files</button>
+                  <button type="button" className="button" onClick={openLinkDialog}><Icon name="link" /> Add link</button>
+                </>
+              )}
+            </div>
+          </section>
         ) : (
-          <main className="grid">
-            {sortedAssets.map((asset, assetIndex) => {
-              const isSelected = selected.has(asset.id);
-              const sourceUrl = asset.sourceUrl;
-              const source = sourceLabel(sourceUrl);
-              const isMusic = isMusicSource(sourceUrl);
-              return (
-                <figure
-                  className={`tile${isSelected ? " tile--selected" : ""}`}
-                  key={asset.id}
-                >
-                  <div className="tile__media">
-                    {asset.kind === "image" ? (
-                      <button
-                        type="button"
-                        className="tile__preview"
-                        onClick={(event) => openViewer(event, asset)}
-                        aria-label={`View ${asset.originalName ?? "image"} larger`}
-                        title="Click to view · Ctrl-click to select · Shift-click for a range"
-                      >
-                        <img
-                          src={thumbUrl(asset)}
-                          alt={asset.originalName ?? asset.hash}
-                          loading="lazy"
-                          width={asset.width}
-                          height={asset.height}
-                        />
-                      </button>
-                    ) : (
-                      <img
-                        src={thumbUrl(asset)}
-                        alt={asset.originalName ?? asset.hash}
-                        loading="lazy"
-                        width={asset.width}
-                        height={asset.height}
-                      />
-                    )}
-                    {asset.kind === "video" && (
-                      <button
-                        type="button"
-                        className="tile__play"
-                        onClick={(event) => openViewer(event, asset)}
-                        aria-label={`Play ${asset.originalName ?? "video"}`}
-                        title="Click to play · Ctrl-click to select · Shift-click for a range"
-                      >
-                        <span className="tile__playIcon" aria-hidden="true">
-                          ▶
-                        </span>
-                        {asset.durationMs !== null && (
-                          <span className="tile__duration">
-                            {formatDuration(asset.durationMs)}
-                          </span>
-                        )}
-                      </button>
-                    )}
-                    {asset.state === "linked" && (
-                      <button
-                        type="button"
-                        className={`tile__download${
-                          downloading.has(asset.id) ? " tile__download--busy" : ""
-                        }`}
-                        disabled={downloading.has(asset.id)}
-                        onClick={() => void runDownload([asset.id])}
-                        title={
-                          downloading.has(asset.id)
-                            ? "Downloading…"
-                            : isMusic
-                              ? "Save this reference's cover artwork to the library."
-                              : source === "X" && asset.kind === "video"
-                                ? "Thumbnail only — download the X video to play it."
-                                : "Linked — click to save a local copy."
-                        }
-                        aria-label={`${isMusic ? "Save artwork for" : "Download"} ${asset.originalName ?? "reference"}`}
-                      >
-                        {/* A corner flag rather than an icon: whether the bytes
-                            are here changes what pressing play will do, so it
-                            says so in words. */}
-                        {downloading.has(asset.id)
-                          ? "Saving…"
-                          : isMusic
-                            ? "Artwork ↓"
-                            : "Linked ↓"}
-                      </button>
-                    )}
-                    {/* Above .tile__play, which covers the whole media box. */}
-                    <button
-                      type="button"
-                      className={`tile__select${isSelected ? " tile__select--on" : ""}`}
-                      onClick={(event) => selectFromPointer(event, asset.id)}
-                      aria-pressed={isSelected}
-                      aria-label={isSelected ? "Deselect" : "Select"}
-                      title="Select · Shift-click for a range"
-                    >
-                      {isSelected ? "✓" : ""}
-                    </button>
-                    {/* Stays visible once a note exists, so an annotated tile
-                        is identifiable without hovering every one. */}
-                    <button
-                      type="button"
-                      className={`tile__note${asset.note ? " tile__note--has" : ""}`}
-                      onClick={() => openNote(asset)}
-                      title={asset.note ?? "Add a note"}
-                      aria-label={asset.note ? "Edit note" : "Add a note"}
-                    >
-                      {asset.note ? "✎" : "+"}
-                    </button>
-                  </div>
-                  <figcaption className="tile__meta">
-                    <div className="tile__nameRow">
-                      <span className="tile__name">
-                        {asset.originalName ?? asset.hash.slice(0, 12)}
-                      </span>
-                      {source && sourceUrl && (
-                        <button
-                          type="button"
-                          className="tile__source"
-                          onClick={() => void openUrl(sourceUrl)}
-                          title={`Open in ${source}`}
-                        >
-                          {source} ↗
-                        </button>
-                      )}
-                    </div>
-                    <span className="tile__dims">
-                      {asset.width}×{asset.height} ·{" "}
-                      {asset.state === "linked" ? (
-                        <span className="tile__linked" title={asset.remoteUrl ?? ""}>
-                          linked
-                        </span>
-                      ) : (
-                        formatBytes(asset.bytes)
-                      )}
-                    </span>
-                    {asset.postedAt && (
-                      <span className="tile__date">
-                        Posted {formatSourceDate(asset.postedAt)}
-                      </span>
-                    )}
-                    {sortKey === "added" && (
-                      <span className="tile__sortValue">
-                        Added {formatImportedDate(asset.importedAt)}
-                      </span>
-                    )}
-                    {sortKey === "xSaved" && asset.xBookmarkSortIndex && (
-                      <span className="tile__sortValue">
-                        Saved on X · {assetIndex + 1} in this view
-                      </span>
-                    )}
-                  </figcaption>
-                  {editingNote === asset.id ? (
-                    <div className="note note--editing">
-                      <textarea
-                        className="note__input"
-                        value={noteDraft}
-                        onChange={(e) => setNoteDraft(e.target.value)}
-                        placeholder="What is this for?"
-                        rows={3}
-                        autoFocus
-                        onKeyDown={(e) => {
-                          // Enter inserts a newline; notes are prose. Ctrl+Enter
-                          // commits, Escape abandons — the shape people expect
-                          // from an inline editor.
-                          if (e.key === "Escape") {
-                            e.preventDefault();
-                            cancelNote();
-                          } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-                            e.preventDefault();
-                            void saveNote(asset.id);
-                          }
-                        }}
-                        // Clicking away saves rather than discarding: losing
-                        // typing to a stray click is the worse failure.
-                        onBlur={() => void saveNote(asset.id)}
-                      />
-                      <div className="note__hint">Ctrl+Enter saves · Esc cancels</div>
-                    </div>
-                  ) : (
-                    asset.note && (
-                      <p
-                        className="note"
-                        onClick={() => openNote(asset)}
-                        title="Click to edit"
-                      >
-                        {asset.note}
-                      </p>
-                    )
-                  )}
-                  <div className="palette">
-                    {asset.swatches.map((s, i) => (
-                      <button
-                        type="button"
-                        key={`${asset.id}-${i}`}
-                        className="palette__swatch"
-                        style={{
-                          background: s.hex,
-                          flexGrow: s.weight,
-                          color: swatchInk(s.l),
-                        }}
-                        title={`${s.hex} — ${Math.round(s.weight * 100)}% · click to find similar`}
-                        onClick={() => {
-                          setActiveBoardId(null);
-                          setSearchFilter(s.hex);
-                          setSearchQuery(s.hex);
-                          clearSelection();
-                        }}
-                      >
-                        <span>{s.hex}</span>
-                      </button>
-                    ))}
-                  </div>
-                </figure>
-              );
-            })}
-          </main>
+          <LibraryGallery assets={sortedAssets} selected={selected} downloading={downloading} layout={viewLayout} sortKey={sortKey}
+            onOpen={openViewer} onSelect={selectFromPointer} onNote={openNote} onDownload={runDownload} onColour={findColour} />
         )}
-      </div>
+      </main>
+
+      {linkOpen && (
+        <Modal label="Add links" onClose={() => setLinkOpen(false)}>
+          <DialogHeader title="Add links" description="Save a reference without downloading the original." onClose={() => setLinkOpen(false)} />
+          <form className="dialog__form" onSubmit={(event) => { event.preventDefault(); void runAddLinks(urlsIn(linkInput)); }}>
+            <label className="field">
+              <span>Links</span>
+              <textarea value={linkInput} data-autofocus rows={4} spellCheck={false} disabled={addingLinks}
+                placeholder="Paste one or more URLs" onChange={(event) => setLinkInput(event.target.value)} />
+            </label>
+            <p className="fieldHint">Supports Vimeo videos, public Instagram videos, X posts, YouTube, Spotify, Apple Music, and media links.</p>
+            {linkError && <p className="inlineError" role="alert">{linkError}</p>}
+            <div className="dialog__actions">
+              <button className="button" type="button" onClick={() => setLinkOpen(false)}>{addingLinks ? "Close" : "Cancel"}</button>
+              <button className="button button--primary" type="submit" disabled={addingLinks || !urlsIn(linkInput).length}>
+                {addingLinks ? "Adding…" : urlsIn(linkInput).length > 1 ? `Add ${urlsIn(linkInput).length} links` : "Add link"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {boardDialog && (
+        <Modal label={boardDialog.kind === "rename" ? "Rename board" : "New board"} onClose={() => { if (!boardBusy) setBoardDialog(null); }}>
+          <DialogHeader title={boardDialog.kind === "rename" ? "Rename board" : "New board"}
+            description={boardDialog.kind === "create" && boardDialog.assetIds.length
+              ? `Add ${boardDialog.assetIds.length} selected reference${boardDialog.assetIds.length === 1 ? "" : "s"} to a new board.`
+              : undefined}
+            onClose={() => { if (!boardBusy) setBoardDialog(null); }} />
+          <form className="dialog__form" onSubmit={(event) => { event.preventDefault(); void saveBoard(); }}>
+            <label className="field"><span>Board name</span>
+              <input value={boardName} maxLength={160} onChange={(event) => setBoardName(event.target.value)}
+                placeholder="e.g. Title sequences" data-autofocus disabled={boardBusy} onFocus={(event) => event.currentTarget.select()} />
+            </label>
+            {boardError && <p className="inlineError" role="alert">{boardError}</p>}
+            <div className="dialog__actions">
+              <button type="button" className="button" disabled={boardBusy} onClick={() => setBoardDialog(null)}>Cancel</button>
+              <button type="submit" className="button button--primary" disabled={boardBusy || !boardName.trim()}>
+                {boardBusy ? "Saving…" : boardDialog.kind === "rename" ? "Save name" : "Create board"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {editingNote && (
+        <Modal label="Reference note" onClose={cancelNote}>
+          <DialogHeader title="Reference note" description={editingNote.originalName ?? "Untitled reference"} onClose={cancelNote} />
+          <form className="dialog__form" onSubmit={(event) => { event.preventDefault(); void saveNote(editingNote.id); }}>
+            <label className="field"><span>Note</span>
+              <textarea data-autofocus value={noteDraft} rows={5} placeholder="What would you like to remember?"
+                onChange={(event) => setNoteDraft(event.target.value)} onKeyDown={(event) => {
+                  if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void saveNote(editingNote.id); }
+                }} />
+            </label>
+            <div className="dialog__actions">
+              <button type="button" className="button" onClick={cancelNote}>Cancel</button>
+              <button type="submit" className="button button--primary">Save note</button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {connectOpen && (
+        <Modal label="X connection" onClose={closeConnection}>
+          <DialogHeader title={DEMO_MODE ? "Connect X (demo)" : "X connection"}
+            description={xState?.connected ? "Your X account is connected." : "Connect your account to sync bookmarks."}
+            onClose={closeConnection} />
+          <form className="dialog__form" onSubmit={(event) => { event.preventDefault(); void connectX(); }}>
+            {DEMO_MODE ? (
+              <label className="field"><span>Demo account</span><input value="@a16z-demo" readOnly /></label>
+            ) : (
+              <>
+                <details className="formDetails" open={!xState?.hasSession}>
+                  <summary>Find your session cookies</summary>
+                  <ol>
+                    <li>Open <code>x.com</code> in a browser where you’re signed in.</li>
+                    <li>Press <kbd>F12</kbd> and choose <strong>Application</strong>.</li>
+                    <li>Under <strong>Cookies</strong>, select <strong>https://x.com</strong>.</li>
+                    <li>Copy the values for <code>auth_token</code> and <code>ct0</code>.</li>
+                  </ol>
+                </details>
+                <div className="formColumns">
+                  <label className="field"><span>auth_token</span><input type="password" value={authTokenInput}
+                    spellCheck={false} autoComplete="off" placeholder="Paste auth_token" onChange={(event) => setAuthTokenInput(event.target.value)} /></label>
+                  <label className="field"><span>ct0</span><input type="password" value={ct0Input}
+                    spellCheck={false} autoComplete="off" placeholder="Paste ct0" onChange={(event) => setCt0Input(event.target.value)} /></label>
+                </div>
+                <p className="fieldHint">Burrow stores these on this device and sends them only to X. Treat them like a password.</p>
+              </>
+            )}
+            {(connectError || (!xChecking && xState?.hasSession && !xState.connected && xState.detail)) &&
+              <p className="inlineError" role="alert">{connectError ?? xState?.detail}</p>}
+            <div className="dialog__actions">
+              {xState?.hasSession && <button type="button" className="button button--dangerText dialog__secondary" disabled={xChecking}
+                onClick={() => void disconnectX()}>Disconnect</button>}
+              <button type="submit" className="button button--primary"
+                disabled={xChecking || (!DEMO_MODE && (!authTokenInput.trim() || !ct0Input.trim()))}>
+                {xChecking ? "Checking connection…" : xState?.hasSession ? "Reconnect" : "Connect X"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {syncOpen && (
+        <Modal label="Sync X bookmarks" onClose={() => setSyncOpen(false)}>
+          <DialogHeader title="Sync X bookmarks" description="Choose what to bring into your library." onClose={() => setSyncOpen(false)} />
+          <form className="dialog__form" onSubmit={(event) => { event.preventDefault(); if (!syncing && !syncDatesInvalid) void runSync(); }}>
+            <fieldset className="syncModes" disabled={syncing}>
+              <legend>Save as</legend>
+              <label className="syncMode"><input type="radio" name="sync-mode" checked={!syncDownload} onChange={() => setSyncDownload(false)} />
+                <span><strong>Linked previews</strong><small>See thumbnails and stream videos as needed.</small></span></label>
+              <label className="syncMode"><input type="radio" name="sync-mode" checked={syncDownload} onChange={() => setSyncDownload(true)} />
+                <span><strong>Downloaded originals</strong><small>Save the full files to watch offline.</small></span></label>
+            </fieldset>
+            <fieldset className="formColumns" disabled={syncing}>
+              <label className="field"><span>Bookmarks</span><select value={syncFolder} onChange={(event) => setSyncFolder(event.target.value)}>
+                <option value="">All bookmarks</option>
+                {folders.map((folder) => <option key={folder} value={folder}>{folder}</option>)}
+              </select></label>
+              <label className="field"><span>Media</span><select value={syncKinds} onChange={(event) => setSyncKinds(event.target.value as SyncKinds)}>
+                <option value="all">Images and videos</option><option value="images">Images</option><option value="videos">Videos</option>
+              </select></label>
+            </fieldset>
+            {foldersLoading && <p className="fieldHint">Looking for bookmark folders…</p>}
+            {foldersError && <p className="fieldHint">Bookmark folders are unavailable. You can still sync all bookmarks.</p>}
+            <fieldset className="syncLimit" disabled={syncing}>
+              <label className="field"><span>Item limit</span><input type="number" min={0} max={MAX_SYNC_BATCH} step={1}
+                value={syncBatch} aria-label="Item limit (0 for all bookmarks)" onChange={(event) => {
+                  const n = Number(event.target.value);
+                  if (Number.isFinite(n)) setSyncBatch(Math.max(0, Math.min(MAX_SYNC_BATCH, Math.floor(n))));
+                }} /></label>
+              <div className="syncLimit__presets" role="group" aria-label="Item limit presets">
+                {SYNC_BATCH_OPTIONS.map((n) => <button key={n} type="button" className="button button--quiet"
+                  aria-pressed={syncBatch === n} onClick={() => setSyncBatch(n)}>{n}</button>)}
+                <button type="button" className="button button--quiet" aria-pressed={syncBatch === 0} onClick={() => setSyncBatch(0)}>All</button>
+              </div>
+            </fieldset>
+            <details className="formDetails" open={syncFrom || syncTo ? true : undefined}>
+              <summary>Filter by date posted</summary>
+              <fieldset className="formColumns" disabled={syncing}>
+                <label className="field"><span>From</span><input type="date" value={syncFrom} onChange={(event) => setSyncFrom(event.target.value)} /></label>
+                <label className="field"><span>Through</span><input type="date" value={syncTo} onChange={(event) => setSyncTo(event.target.value)} /></label>
+              </fieldset>
+            </details>
+            {(syncError || syncDatesInvalid) && <p className="inlineError" role="alert">{syncError ?? "Choose an end date on or after the start date."}</p>}
+            <div className="dialog__actions">
+              <button type="button" className="button" onClick={() => setSyncOpen(false)}>{syncing ? "Keep browsing" : "Cancel"}</button>
+              <button type="submit" className="button button--primary" disabled={syncing || syncDatesInvalid}>
+                <Icon name="sync" size={17} /> {syncing ? "Syncing…" : "Start sync"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {shortcutsOpen && (
+        <Modal label="Keyboard shortcuts" onClose={() => setShortcutsOpen(false)}>
+          <DialogHeader title="Keyboard shortcuts" onClose={() => setShortcutsOpen(false)} />
+          <dl className="shortcuts">
+            <div><dt>Search this view</dt><dd><kbd>Ctrl</kbd> <kbd>K</kbd></dd></div>
+            <div><dt>Paste a link into the library</dt><dd><kbd>Ctrl</kbd> <kbd>V</kbd></dd></div>
+            <div><dt>Toggle a reference in the selection</dt><dd><kbd>Ctrl</kbd> + click</dd></div>
+            <div><dt>Select a range of references</dt><dd><kbd>Shift</kbd> + click</dd></div>
+            <div><dt>Previous / next reference in the viewer</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd></div>
+            <div><dt>Previous / next video frame</dt><dd><kbd>W</kbd> <kbd>E</kbd></dd></div>
+            <div><dt>Save a video snapshot</dt><dd><kbd>Shift</kbd> <kbd>S</kbd></dd></div>
+            <div><dt>Go back or close a dialog</dt><dd><kbd>Esc</kbd></dd></div>
+          </dl>
+        </Modal>
+      )}
 
       {selected.size > 0 && (
-        <div className="tray">
+        <div className="tray" role="group" aria-label="Selected references">
           <span className="tray__count">
-            {selected.size} selected
+            <Icon name="check" size={15} /> {selected.size} selected
           </span>
+          <button type="button" className="button" disabled={openboardBusy} onClick={() => void showOpenboard([...selected])}>
+            <Icon name="external" size={16} /> Send to Openboard
+          </button>
 
           <select
             className="tray__picker"
+            aria-label="Add selected references to board"
             defaultValue=""
             onChange={(e) => {
               const value = e.target.value;
               e.target.value = "";
-              if (value === "__new") void addSelectionToNewBoard();
+              if (value === "__new") editBoard({ kind: "create", assetIds: [...selected] });
               else if (value) void addSelectionTo(Number(value));
             }}
           >
@@ -2177,6 +2276,7 @@ export default function App() {
           {activeBoard && boards.length > 1 && (
             <select
               className="tray__picker"
+              aria-label="Move selected references to board"
               defaultValue=""
               onChange={(e) => {
                 const value = e.target.value;
@@ -2198,7 +2298,7 @@ export default function App() {
           )}
 
           {activeBoard && (
-            <button type="button" onClick={() => void removeSelectionFromBoard()}>
+            <button type="button" className="button" onClick={() => void removeSelectionFromBoard()}>
               Remove from board
             </button>
           )}
@@ -2206,6 +2306,7 @@ export default function App() {
           {selectedLinked.length > 0 && (
             <button
               type="button"
+              className="button"
               disabled={downloading.size > 0}
               onClick={() => void runDownload(selectedLinked)}
               title="Fetch the media for the linked references in this selection"
@@ -2218,14 +2319,14 @@ export default function App() {
 
           <button
             type="button"
-            className="tray__delete"
-            onClick={() => void deleteSelection()}
+            className="button button--dangerText"
+            onClick={() => requestDelete(assets.filter((asset) => selected.has(asset.id)))}
             title="Erase from the library and delete the stored files"
           >
-            Delete…
+            <Icon name="trash" size={16} /> Delete…
           </button>
 
-          <button type="button" className="tray__clear" onClick={clearSelection}>
+          <button type="button" className="button button--quiet tray__clear" onClick={clearSelection}>
             Clear
           </button>
         </div>
@@ -2233,198 +2334,357 @@ export default function App() {
 
       {dragging && (
         <div className="dropzone">
-          <p>Release to import</p>
+          <p><Icon name="plus" size={21} /> Drop to add references</p>
         </div>
       )}
 
       {viewing && (
-        <div
-          className="player"
-          role="dialog"
-          aria-modal="true"
-          aria-label={viewing.originalName ?? "Reference viewer"}
-          onClick={() => void closeViewer()}
-        >
-          <div
-            className="player__frame"
-            ref={viewerFrame}
-            onClick={(event) => event.stopPropagation()}
-          >
-            {sortedAssets.length > 1 && (
-              <button
-                type="button"
-                className="player__nav player__nav--previous"
-                onClick={() => stepViewer(-1)}
-                aria-label="Previous reference"
-                title="Previous (Left arrow)"
-              >
-                ‹
-              </button>
-            )}
-            {viewing.kind === "image" ? (
-              <div className="player__imageStage">
-                <img
-                  className="player__image"
-                  src={viewing.state === "local" ? blobUrl(viewing) : thumbUrl(viewing)}
-                  alt={viewing.originalName ?? "Reference"}
-                />
+        <Modal label={viewing.originalName ?? "Reference viewer"} className="player"
+          onClose={() => {
+            if (clipOpen) closeClipEditor();
+            else if (!document.fullscreenElement) void closeViewer();
+          }}>
+          <div className={`player__frame${clipOpen ? " player__frame--clipping" : ""}`} ref={viewerFrame}>
+            <header className="player__header">
+              <span className="player__kind"><Icon name={viewing.kind === "video" ? "video" : "image"} size={19} /></span>
+              <div className="player__identity">
+                <h2 title={viewing.originalName ?? viewing.hash}>{viewing.originalName ?? viewing.hash.slice(0, 12)}</h2>
+                <div className="player__details">
+                  {viewing.width > 0 && viewing.height > 0 && <span>{viewing.width} × {viewing.height}</span>}
+                  <span>{viewing.clipSourceAssetId !== null ? "Virtual clip" : viewing.state === "linked" ? "Linked reference" : viewing.ext.toUpperCase()}</span>
+                  {viewing.sourceUrl && <button type="button" className="player__source" onClick={() => void openUrl(viewing.sourceUrl!)}>
+                    {sourceLabel(viewing.sourceUrl) ?? "Source"} <Icon name="external" size={13} />
+                  </button>}
+                </div>
               </div>
-            ) : isPlayableInline(viewing) &&
-            !playbackFailed &&
-            playbackUrl(viewing, videoQualityUrl) ? (
-              <video
-                // X links use Burrow's range-aware protocol; other links stream
-                // from their host and local videos play off disk.
-                crossOrigin={viewing.state === "linked" ? "anonymous" : undefined}
-                src={playbackUrl(viewing, videoQualityUrl) ?? undefined}
-                ref={viewerVideo}
-                poster={thumbUrl(viewing)}
-                controls
-                autoPlay
-                onError={() => setPlaybackFailed(true)}
-              />
-            ) : (
-              <div className="player__fallback">
-                {viewing.state === "linked" && (
-                  <img
-                    className="player__poster"
-                    src={thumbUrl(viewing)}
-                    alt=""
-                    aria-hidden="true"
-                  />
-                )}
-                <p>
-                  {viewing.state === "linked" && playbackFailed
-                      ? "Burrow couldn't stream this video from its source. The link may have expired."
-                    : `This one won't play in the app${
-                        playbackFailed ? " — the codec isn't supported here." : "."
-                      }`}
-                </p>
-                <p className="player__fallbackDetail">
-                  {viewing.mime} · {viewing.ext.toUpperCase()}
-                </p>
-                {viewing.state === "linked" ? (
-                  <button
-                    type="button"
-                    disabled={downloading.has(viewing.id)}
-                    onClick={() => void downloadAndPlay(viewing)}
-                  >
-                    {downloading.has(viewing.id) ? "Downloading…" : "Download & play"}
-                  </button>
-                ) : (
-                  <button type="button" onClick={() => void openPath(viewing.blobPath)}>
-                    Open in default player
-                  </button>
-                )}
-              </div>
-            )}
-            {sortedAssets.length > 1 && (
-              <button
-                type="button"
-                className="player__nav player__nav--next"
-                onClick={() => stepViewer(1)}
-                aria-label="Next reference"
-                title="Next (Right arrow)"
-              >
-                ›
+              {viewerIndex >= 0 && <span className="player__index" aria-label={`Reference ${viewerIndex + 1} of ${referenceCount}`}>
+                {viewerIndex + 1} <span>/</span> {referenceCount}
+              </span>}
+              <button type="button" className="iconButton player__fullscreen" onClick={() => void toggleViewerFullscreen()}
+                aria-label={viewerFullscreen ? "Exit full screen" : "View full screen"}
+                title={viewerFullscreen ? "Exit full screen" : "Full screen"}>
+                <Icon name={viewerFullscreen ? "fullscreenExit" : "fullscreen"} />
               </button>
-            )}
-            <div className="player__meta">
-              <span>{viewing.originalName ?? viewing.hash.slice(0, 12)}</span>
-              <small>
-                {Math.max(
-                  sortedAssets.findIndex((asset) => asset.id === viewing.id) + 1,
-                  1,
-                )}{" "}
-                / {sortedAssets.length}
-              </small>
-              {viewing.kind === "image" && viewing.state === "linked" && (
-                <button
-                  type="button"
-                  className="player__downloadOriginal"
-                  disabled={downloading.has(viewing.id)}
-                  onClick={() => void downloadAndPlay(viewing)}
-                  title="Save the original image locally and show it at full resolution"
-                >
-                  {downloading.has(viewing.id) ? "Downloading…" : "Get original"}
-                </button>
+              <button type="button" className="iconButton" data-autofocus aria-label="Close viewer" title="Close viewer (Esc)" onClick={() => void closeViewer()}>
+                <Icon name="close" size={21} />
+              </button>
+            </header>
+
+            <div className="player__stage">
+              {referenceCount > 1 && !clipOpen && (
+                <button type="button" className="player__nav player__nav--previous" aria-label="Previous reference"
+                  title="Previous reference (Left arrow)" onClick={() => stepViewer(-1)}><Icon name="left" size={22} /></button>
               )}
-              {viewing.kind === "video" &&
-                viewing.state === "linked" &&
-                sourceLabel(viewing.sourceUrl) === "X" && (
-                  <select
-                    className="player__quality"
-                    value={videoQualityUrl ?? ""}
-                    disabled={qualitiesLoading || videoQualities.length === 0}
-                    onChange={(event) => {
-                      setPlaybackFailed(false);
-                      setVideoQualityUrl(event.target.value || null);
-                    }}
-                    aria-label="Streaming quality"
-                    title={
-                      qualityError ??
-                      (qualitiesLoading
-                        ? "Finding available X video qualities…"
-                        : "Change streaming quality")
-                    }
-                  >
-                    {qualitiesLoading ? (
-                      <option value="">Quality…</option>
-                    ) : videoQualities.length === 0 ? (
-                      <option value="">Auto quality</option>
-                    ) : (
-                      videoQualities.map((quality, index) => (
-                        <option value={quality.url} key={quality.url}>
-                          {quality.label}{index === 0 ? " · Best" : ""}
-                        </option>
-                      ))
+              <div className="player__display">
+                {viewing.localPath && !viewing.sourceAvailable ? (
+                  <div className="player__fallback">
+                    <img className="player__poster" src={thumbUrl(viewing)} alt="" />
+                    <strong>Original file unavailable</strong>
+                    <p>Connect the drive it’s on, or point Burrow to its new location.</p>
+                    <button type="button" className="button button--primary" disabled={locatingFile} onClick={() => void locateOriginal(viewing)}>
+                      <Icon name="folder" size={16} /> {locatingFile ? "Locating…" : "Locate file"}
+                    </button>
+                  </div>
+                ) : viewing.kind === "image" ? (
+                  <img className="player__image" src={viewing.state === "local" ? blobUrl(viewing) : thumbUrl(viewing)} alt={viewing.originalName ?? "Reference"} />
+                ) : isPlayableInline(viewing) && !playbackFailed && playbackUrl(viewing, videoQualityUrl) ? (
+                    <video
+                      // X links use Burrow's range-aware protocol; other links stream
+                      // from their host and local videos play off disk.
+                      crossOrigin={viewing.state === "linked" ? "anonymous" : undefined}
+                    src={adaptiveVimeo(viewing) ? undefined : playbackUrl(viewing, videoQualityUrl) ?? undefined}
+                      ref={viewerVideo}
+                      poster={thumbUrl(viewing)}
+                      controls
+                      autoPlay
+                      onLoadedMetadata={(event) => {
+                        const video = event.currentTarget;
+                        const duration = Number.isFinite(video.duration)
+                          ? Math.round(video.duration * 1000)
+                          : (viewing.durationMs ?? 0);
+                        const start = viewing.clipStartMs ?? 0;
+                        const end = viewing.clipEndMs ?? duration;
+                        setViewerDurationMs(duration);
+                        setViewerPositionMs(start);
+                        setClipStartMs(start);
+                        setClipEndMs(end);
+                        if (start > 0 && Math.abs(video.currentTime * 1000 - start) > 5) {
+                          video.currentTime = start / 1000;
+                        }
+                      }}
+                      onLoadedData={(event) => watchVideoFrames(event.currentTarget)}
+                      onTimeUpdate={(event) => {
+                        const video = event.currentTarget;
+                        const position = Math.round(video.currentTime * 1000);
+                        setViewerPositionMs(position);
+                        const rangeStart = viewing.clipStartMs ?? (clipPreviewing ? clipStartMs : null);
+                        const rangeEnd = viewing.clipEndMs ?? (clipPreviewing ? clipEndMs : null);
+                        if (rangeStart !== null && position < rangeStart - 5) {
+                          video.currentTime = rangeStart / 1000;
+                        } else if (rangeEnd !== null && position >= rangeEnd - 5) {
+                          video.pause();
+                          const finalPosition = Math.max(
+                            rangeStart ?? 0,
+                            rangeEnd - Math.max(10, Math.round(frameDurationSeconds.current * 1000)),
+                          );
+                          video.currentTime = finalPosition / 1000;
+                          setViewerPositionMs(finalPosition);
+                          setClipPreviewing(false);
+                        }
+                      }}
+                      onPlay={(event) => {
+                        const video = event.currentTarget;
+                        const rangeStart = viewing.clipStartMs ?? (clipPreviewing ? clipStartMs : 0);
+                        const rangeEnd = viewing.clipEndMs ?? (clipPreviewing ? clipEndMs : null);
+                        if (rangeEnd !== null && video.currentTime * 1000 >= rangeEnd - 5) {
+                          video.currentTime = rangeStart / 1000;
+                        }
+                      }}
+                      onError={() => setPlaybackFailed(true)}
+                    />
+                ) : (
+                  <div className="player__fallback">
+                    <img className="player__poster" src={thumbUrl(viewing)} alt="" />
+                    <strong>{viewing.state === "linked" ? "Video couldn’t stream" : "Video can’t play in Burrow"}</strong>
+                    <p>{viewing.state === "linked" ? "The source may be unavailable. Try opening the original post." : "Open the original in your default video player."}</p>
+                    {viewing.state === "linked" && viewing.sourceUrl ? (
+                      <button type="button" className="button" onClick={() => void openUrl(viewing.sourceUrl!)}>
+                        Open source <Icon name="external" size={15} />
+                      </button>
+                    ) : viewing.state === "local" ? (
+                      <button type="button" className="button" onClick={() => void (viewing.localPath ? openLocalSource(viewing.id) : openPath(viewing.blobPath)).catch((e) => setError(String(e)))}>
+                        Open in default player <Icon name="external" size={15} />
+                      </button>
+                    ) : null}
+                  </div>
+                )}
+              </div>
+              {referenceCount > 1 && !clipOpen && (
+                <button type="button" className="player__nav player__nav--next" aria-label="Next reference"
+                  title="Next reference (Right arrow)" onClick={() => stepViewer(1)}><Icon name="right" size={22} /></button>
+              )}
+            </div>
+
+            {(error || viewerMessage || (notice?.downloaded !== undefined && notice.failed.length > 0)) && (
+              <div className={`player__message${error || !viewerMessage ? " player__message--error" : ""}`} role={error ? "alert" : "status"}>
+                <Icon name={error || !viewerMessage ? "warning" : "check"} size={17} />
+                <span>{error ?? viewerMessage ?? notice?.failed[0]?.reason}</span>
+                <button type="button" className="iconButton" aria-label="Dismiss viewer message" onClick={() => {
+                  setError(null); setViewerMessage(null);
+                  if (notice?.downloaded !== undefined && notice.failed.length) setNotice(null);
+                }}><Icon name="close" size={15} /></button>
+              </div>
+            )}
+
+            {clipOpen && viewing.kind === "video" && viewing.sourceAvailable !== false && (
+              <section className="player__clipEditor" aria-label="Clip editor">
+                <div className="clip__heading">
+                  <div><h3>{viewing.state === "linked" ? "Trim linked video" : "Trim video"}</h3>
+                    <span>Clip length <strong>{formatFrameTime(clipEndMs - clipStartMs)}</strong></span></div>
+                  <button type="button" className="button button--quiet" onClick={closeClipEditor}><Icon name="left" size={16} /> Back to viewer</button>
+                </div>
+                <div className="clip__body">
+                  <div className="clip__range">
+                    <label htmlFor="clip-in">In <output>{formatFrameTime(clipStartMs)}</output></label>
+                    <input id="clip-in" type="range" min={0} max={Math.max(0, clipEndMs - 10)} step={1} value={clipStartMs}
+                      aria-valuetext={formatFrameTime(clipStartMs)} onChange={(event) => {
+                        setClipPreviewing(false); setClipStartMs(Number(event.target.value));
+                      }} />
+                    <button type="button" className="button button--quiet" aria-label="Set in point at playhead" onClick={() => {
+                      setClipPreviewing(false); setClipStartMs(Math.max(0, Math.min(viewerPositionMs, clipEndMs - 10)));
+                    }}>Use playhead</button>
+                    <button type="button" className="button" aria-label="Set in point to start of video" onClick={() => { setClipPreviewing(false); setClipStartMs(0); }}>Start</button>
+                  </div>
+                  <div className="clip__range">
+                    <label htmlFor="clip-out">Out <output>{formatFrameTime(clipEndMs)}</output></label>
+                    <input id="clip-out" type="range" min={Math.min(viewerDurationMs, clipStartMs + 10)} max={viewerDurationMs} step={1} value={clipEndMs}
+                      aria-valuetext={formatFrameTime(clipEndMs)} onChange={(event) => {
+                        setClipPreviewing(false); setClipEndMs(Number(event.target.value));
+                      }} />
+                    <button type="button" className="button button--quiet" aria-label="Set out point at playhead" onClick={() => {
+                      setClipPreviewing(false); setClipEndMs(Math.min(viewerDurationMs, Math.max(viewerPositionMs, clipStartMs + 10)));
+                    }}>Use playhead</button>
+                    <button type="button" className="button" aria-label="Set out point to end of video" onClick={() => {
+                      setClipPreviewing(false); setClipEndMs(viewerDurationMs);
+                    }}>End</button>
+                  </div>
+                  <div className="clip__options">
+                    <label className="field"><span>Clip name <small>(optional)</small></span>
+                      <input type="text" value={clipName} maxLength={160} onChange={(event) => setClipName(event.target.value)} placeholder="Name this clip" />
+                    </label>
+                    {viewing.state === "local" && (
+                      <label className="field"><span>Cut mode</span>
+                        <select value={clipPrecise ? "precise" : "fast"} onChange={(event) => setClipPrecise(event.target.value === "precise")}>
+                          <option value="precise">Precise cut</option><option value="fast">Fast cut (nearest keyframe)</option>
+                        </select>
+                      </label>
                     )}
+                  </div>
+                </div>
+                <div className="clip__footer">
+                  {viewing.state === "linked" && <span>Plays from the original source.</span>}
+                  <button type="button" className="button" disabled={creatingClip || clipEndMs <= clipStartMs}
+                    onClick={() => {
+                      const video = viewerVideo.current;
+                      if (!video) return;
+                      setClipPreviewing(true);
+                      video.currentTime = clipStartMs / 1000;
+                      void video.play().catch(() => setClipPreviewing(false));
+                    }}><Icon name="play" size={15} /> Preview range</button>
+                  <button type="button" className="button button--primary" disabled={creatingClip || clipEndMs <= clipStartMs}
+                    onClick={() => void saveVideoClip()}>
+                    {creatingClip ? viewing.state === "linked" ? "Saving…" : "Rendering…" : viewing.state === "linked" ? "Save virtual clip" : "Render MP4"}
+                  </button>
+                </div>
+              </section>
+            )}
+
+            <footer className="player__toolbar">
+              {viewing.kind === "video" && isPlayableInline(viewing) && !playbackFailed &&
+                (!viewing.localPath || viewing.sourceAvailable) && (
+                <div className="player__tools">
+                  <span className="player__time" aria-label="Current playhead position">{formatFrameTime(viewerPositionMs)}</span>
+                  <div className="player__frames" role="group" aria-label="Frame stepping">
+                    <button type="button" className="iconButton" onClick={() => scrubFrame(-1)} aria-label="Previous frame" aria-keyshortcuts="W" title="Previous frame (W)">
+                      <Icon name="frameBack" size={17} />
+                    </button>
+                    <button type="button" className="iconButton" onClick={() => scrubFrame(1)} aria-label="Next frame" aria-keyshortcuts="E" title="Next frame (E)">
+                      <Icon name="frameNext" size={17} />
+                    </button>
+                  </div>
+                  <button type="button" className="button button--quiet" disabled={capturingFrame} onClick={() => void takeVideoSnapshot()}
+                    aria-keyshortcuts="Shift+S" aria-label="Snapshot" title="Save current frame (Shift + S)">
+                    <Icon name="camera" size={17} /><span>{capturingFrame ? "Saving…" : "Snapshot"}</span>
+                  </button>
+                  {viewing.clipSourceAssetId === null && !clipOpen && (
+                    <button type="button" className="button button--quiet" onClick={openClipEditor} title="Choose the part of the video to keep">
+                      <Icon name="scissors" size={17} /> Clip
+                    </button>
+                  )}
+                </div>
+              )}
+              <div className="player__tools player__tools--end">
+                <button type="button" className="button button--quiet" disabled={openboardBusy} onClick={() => void showOpenboard([viewing.id])}
+                  title="Add this reference to an Openboard board"><Icon name="external" size={16} /> Openboard</button>
+                {adaptiveVimeo(viewing) && vimeoLevels.length > 0 && (
+                  <select className="player__quality" aria-label="Vimeo streaming quality" value={vimeoLevel}
+                    onChange={(event) => {
+                      const level = Number(event.target.value);
+                      setVimeoLevel(level);
+                      if (vimeoPlayer.current) {
+                        vimeoPlayer.current.autoLevelCapping = level < 0
+                          ? Math.max(0, vimeoPlayer.current.levels.reduce((last, item, index) => item.height <= 720 ? index : last, -1)) : -1;
+                        vimeoPlayer.current.currentLevel = level;
+                      }
+                    }}>
+                    <option value={-1}>Auto (up to 720p)</option>
+                    {vimeoLevels.map((level) => <option value={level.index} key={level.index}>{level.label}</option>)}
                   </select>
                 )}
-              {viewing.kind === "video" && (
-                <button
-                  type="button"
-                  className="player__snapshot"
-                  disabled={
-                    !isPlayableInline(viewing) ||
-                    playbackFailed ||
-                    capturingFrame
-                  }
-                  onClick={() => void takeVideoSnapshot()}
-                  aria-keyshortcuts="Shift+S"
-                  title="Save the current video frame (Shift + S)"
-                >
-                  {capturingFrame ? "Saving…" : "Snapshot · Shift+S"}
+                {viewing.kind === "video" && viewing.state === "linked" && sourceLabel(viewing.sourceUrl) === "X" && (
+                  <select className="player__quality" value={videoQualityUrl ?? ""} disabled={qualitiesLoading || videoQualities.length === 0}
+                    onChange={(event) => { setPlaybackFailed(false); setVideoQualityUrl(event.target.value || null); }}
+                    aria-label="Streaming quality" title={qualityError ?? "Change streaming quality"}>
+                    {videoQualities.length ? videoQualities.map((quality) => <option value={quality.url} key={quality.url}>{quality.label}</option>)
+                      : <option value="">{qualitiesLoading ? "Loading quality…" : "Auto quality"}</option>}
+                  </select>
+                )}
+                {viewing.state === "linked" && viewing.clipSourceAssetId === null && (
+                  <button type="button" className="button button--quiet" disabled={downloading.size > 0}
+                    title={isMusicSource(viewing.sourceUrl) ? "Save cover artwork" : "Save for offline use"}
+                    onClick={() => void downloadAndPlay(viewing)}>
+                    <Icon name="download" size={17} /> {downloading.has(viewing.id) ? "Downloading…" : isMusicSource(viewing.sourceUrl) ? "Save artwork" : "Download"}
+                  </button>
+                )}
+                {viewing.localPath && viewing.sourceAvailable && (
+                  <button type="button" className="iconButton" disabled={locatingFile} aria-label="Locate original file"
+                    title={`Locate original: ${originalPathLabel(viewing.localPath)}`} onClick={() => void locateOriginal(viewing)}>
+                    <Icon name="folder" size={17} />
+                  </button>
+                )}
+                <button type="button" className="iconButton iconButton--danger" aria-label="Delete reference" title="Delete reference"
+                  onClick={() => { viewerVideo.current?.pause(); requestDelete([viewing], true); }}>
+                  <Icon name="trash" size={17} />
                 </button>
-              )}
-              <button
-                type="button"
-                className="player__fullscreen"
-                onClick={() => void toggleViewerFullscreen()}
-                aria-label={viewerFullscreen ? "Exit full screen" : "View full screen"}
-                title={viewerFullscreen ? "Exit full screen" : "View full screen"}
-              >
-                {viewerFullscreen ? "Exit full screen" : "Full screen"}
-              </button>
-              <button
-                type="button"
-                className="player__delete"
-                onClick={() => void deleteViewedAsset()}
-                title="Permanently delete this reference"
-              >
-                Delete
-              </button>
-              <button
-                type="button"
-                onClick={() => void closeViewer()}
-                aria-label="Close"
-                title="Close (Esc)"
-              >
-                ×
-              </button>
-            </div>
+              </div>
+            </footer>
           </div>
-        </div>
+        </Modal>
+      )}
+
+      {openboardTargets !== null && (
+        <Modal label={openboardTargets.length ? "Send to Openboard" : "Openboard connection"} onClose={() => setOpenboardTargets(null)}>
+          <DialogHeader title={openboardTargets.length ? "Send to Openboard" : "Openboard connection"}
+            description={openboardTargets.length ? `Add ${openboardTargets.length} selected reference${openboardTargets.length === 1 ? "" : "s"} to a board on this computer.` : "Connect once, then send references from the viewer or a selection."}
+            onClose={() => setOpenboardTargets(null)} />
+          <div className="dialog__form">
+            {!openboardConnection && openboardBusy ? <p className="fieldHint" role="status">Checking Openboard…</p>
+            : !openboardConnection?.connected ? (
+              <form className="openboardForm" onSubmit={(event) => { event.preventDefault(); void connectOpenboard(); }}>
+                <p className="fieldHint">{openboardConnection?.detail ?? "Open Openboard, choose Connect Burrow in its sidebar, and generate a connection code."}</p>
+                <label className="field"><span>Connection code</span><input value={openboardCode} data-autofocus
+                  onChange={(event) => setOpenboardCode(event.target.value)} spellCheck={false} autoComplete="off" maxLength={24}
+                  placeholder="Paste the code from Openboard" disabled={openboardBusy} /></label>
+                <details className="formDetails"><summary>Connection settings</summary>
+                  <label className="field"><span>Local Openboard port</span>
+                    <input type="number" value={openboardPort} min={1} max={65535}
+                      onChange={(event) => setOpenboardPort(Number(event.target.value))} disabled={openboardBusy} /></label>
+                </details>
+                <button type="submit" className="button button--primary" disabled={openboardBusy || !/^[a-f0-9]{24}$/i.test(openboardCode.trim()) || openboardPort < 1 || openboardPort > 65535}>
+                  {openboardBusy ? "Connecting…" : "Connect"}
+                </button>
+              </form>
+            ) : (
+              <>
+                <p className="fieldHint"><Icon name="check" size={14} /> Connected to Openboard on this computer.</p>
+                {openboardTargets.length > 0 && (
+                  <>
+                    <label className="field"><span>Destination board</span>
+                      <select value={openboardChoice} onChange={(event) => setOpenboardChoice(event.target.value)} disabled={openboardBusy}>
+                        {openboardList.length ? openboardList.map((board) => <option value={board.id} key={board.id}>{board.title}</option>)
+                          : <option value="">Create a board in Openboard first</option>}
+                      </select>
+                    </label>
+                    <label className="openboardCopy"><input type="checkbox" checked={openboardCopy}
+                      onChange={(event) => setOpenboardCopy(event.target.checked)} disabled={openboardBusy} />
+                      <span><strong>Keep independent copies of local files</strong><small>Off uses the existing file. If you delete it from Burrow, Openboard may need it relinked.</small></span>
+                    </label>
+                    <p className="fieldHint">Online references stay as source links. Virtual clip ranges travel with them; X and Instagram’s embedded posts may still show the full video.</p>
+                  </>
+                )}
+              </>
+            )}
+            {openboardError && <p className="inlineError" role="alert">{openboardError}</p>}
+            {openboardMessage && <p className="fieldHint" role="status">{openboardMessage}</p>}
+            <div className="dialog__actions">
+              {openboardConnection?.connected && <button type="button" className="button button--dangerText dialog__secondary" disabled={openboardBusy}
+                onClick={async () => {
+                  setOpenboardBusy(true); setOpenboardError(null);
+                  try { await disconnectOpenboard(); setOpenboardConnection(null); setOpenboardList([]); }
+                  catch(e) { setOpenboardError(String(e)); } finally { setOpenboardBusy(false); }
+                }}>Disconnect</button>}
+              <button type="button" className="button" onClick={() => setOpenboardTargets(null)}>{openboardBusy ? "Keep browsing" : "Close"}</button>
+              {openboardConnection?.connected && openboardTargets.length > 0 && <button type="button" className="button button--primary"
+                disabled={openboardBusy || !openboardChoice || openboardTargets.length > 100} onClick={() => void sendOpenboard()}>
+                {openboardBusy ? "Sending…" : "Send to board"}
+              </button>}
+            </div>
+            {openboardTargets.length > 100 && <p className="inlineError">Send up to 100 references at a time.</p>}
+          </div>
+        </Modal>
+      )}
+
+      {confirmation && (
+        <Modal label={confirmation.title} onClose={() => setConfirmation(null)}>
+          <DialogHeader title={confirmation.title} description={confirmation.detail} onClose={() => setConfirmation(null)} />
+          {confirmation.extra && <p className="dialog__bodyText">{confirmation.extra}</p>}
+          <div className="dialog__actions dialog__actions--standalone">
+            <button type="button" className="button" data-autofocus onClick={() => setConfirmation(null)}>Cancel</button>
+            <button type="button" className={`button ${confirmation.danger ? "button--danger" : "button--primary"}`} onClick={() => void runConfirmation()}>
+              {confirmation.action}
+            </button>
+          </div>
+        </Modal>
       )}
     </div>
   );

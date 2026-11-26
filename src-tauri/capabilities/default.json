@@ -16,6 +16,9 @@
         },
         {
           "path": "$APPLOCALDATA/X Downloads/**"
+        },
+        {
+          "path": "$APPLOCALDATA/Screenshots"
         }
       ]
     },

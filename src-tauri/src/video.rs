@@ -113,6 +113,61 @@ fn media_command(name: &str) -> Command {
     }
 }
 
+/// Remux Vimeo's adaptive video and audio; runs only after Download is chosen.
+/// Stream-copying avoids encoding work while the rest of the app stays usable.
+pub fn save_hls(url: &str, dest: &Path, duration_seconds: Option<u32>) -> Result<u64> {
+    if !crate::vimeo::is_media_url(url) {
+        return Err(Error::Media("Untrusted Vimeo stream.".into()));
+    }
+    crate::link::check_fetchable(url)?;
+    let mut command = media_command("ffmpeg");
+    command.args([
+        "-v",
+        "error",
+        "-nostdin",
+        "-n",
+        "-rw_timeout",
+        "15000000",
+        "-protocol_whitelist",
+        "http,https,tcp,tls,crypto",
+        "-headers",
+        "Referer: https://player.vimeo.com/\r\n",
+        "-i",
+        url,
+    ]);
+    if let Some(seconds) = duration_seconds {
+        command.args(["-t", &seconds.to_string()]);
+    }
+    let result = command
+        .args([
+            "-sn",
+            "-dn",
+            "-c",
+            "copy",
+            "-threads",
+            "1",
+            "-fs",
+            "4294967296",
+            "-map_metadata",
+            "-1",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+        ])
+        .arg(dest)
+        .output()
+        .map_err(|e| tool_missing("ffmpeg", &e))?;
+    let bytes = dest.metadata().map(|m| m.len()).unwrap_or(0);
+    if !result.status.success() || bytes == 0 || bytes >= 4 * 1024 * 1024 * 1024 {
+        let _ = std::fs::remove_file(dest);
+        return Err(Error::Media(
+            "Vimeo's video could not be saved. Check the source and try again.".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
 fn tool_missing(name: &str, e: &std::io::Error) -> Error {
     if e.kind() == std::io::ErrorKind::NotFound {
         Error::Ffmpeg(format!(
@@ -300,6 +355,103 @@ pub fn extract_frame_at(path: &Path, position_ms: i64) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+/// Writes one non-destructive in/out selection to a standalone MP4.
+///
+/// Fast mode copies the existing streams and therefore starts on the nearest
+/// usable keyframe. Precise mode decodes and re-encodes the selected range so
+/// its first and last frames follow the requested playhead positions.
+pub fn render_clip(
+    input: &Path,
+    output: &Path,
+    start_ms: i64,
+    end_ms: i64,
+    precise: bool,
+) -> Result<()> {
+    if start_ms < 0 || end_ms <= start_ms {
+        return Err(Error::Ffmpeg(
+            "clip end must be after clip start".to_string(),
+        ));
+    }
+    let start = start_ms as f64 / 1_000.0;
+    let duration = (end_ms - start_ms) as f64 / 1_000.0;
+    // The LGPL bundle includes OpenH264, not GPL-only libx264. Inspect the
+    // actual executable rather than assuming the development PATH build.
+    let encoder = if precise {
+        let encoders = media_command("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .map_err(|error| tool_missing("ffmpeg", &error))?;
+        let listing = String::from_utf8_lossy(&encoders.stdout);
+        Some(
+            if listing.split_whitespace().any(|word| word == "libx264") {
+                "libx264"
+            } else if listing.split_whitespace().any(|word| word == "libopenh264") {
+                "libopenh264"
+            } else {
+                return Err(Error::Ffmpeg(
+                "Precise clipping needs an H.264 encoder. Reinstall Burrow's bundled media tools, or use Fast mode.".to_string(),
+            ));
+            },
+        )
+    } else {
+        None
+    };
+    let mut command = media_command("ffmpeg");
+    command
+        .args(["-v", "error", "-y", "-ss", &format!("{start:.3}")])
+        .arg("-i")
+        .arg(input)
+        .args([
+            "-t",
+            &format!("{duration:.3}"),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a?",
+            "-map_metadata",
+            "-1",
+        ]);
+    if let Some(encoder) = encoder {
+        command.args(["-c:v", encoder]);
+        if encoder == "libx264" {
+            command.args(["-preset", "medium", "-crf", "18"]);
+        } else {
+            // OpenH264 uses bitrate-based quality, and supports even-sized
+            // YUV420 frames. Padding preserves odd-dimension source pixels.
+            let info =
+                probe(input)?.ok_or_else(|| Error::Ffmpeg("No video stream found".to_string()))?;
+            let bitrate = (u64::from(info.width) * u64::from(info.height) * 6).max(2_000_000);
+            command.args(["-b:v", &bitrate.to_string()]);
+        }
+        command.args([
+            "-vf",
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+        ]);
+    } else {
+        command.args(["-c", "copy", "-avoid_negative_ts", "make_zero"]);
+    }
+    let output_result = command
+        .args(["-movflags", "+faststart"])
+        .arg(output)
+        .output()
+        .map_err(|error| tool_missing("ffmpeg", &error))?;
+    if !output_result.status.success() || !output.is_file() {
+        let stderr = String::from_utf8_lossy(&output_result.stderr);
+        let detail = stderr.trim();
+        return Err(Error::Ffmpeg(format!(
+            "could not create clip from {}: {detail}",
+            input.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Decodes one frame from a file or a remote URL.
 ///
 /// Against a URL this is a range request around the seek point rather than a
@@ -355,7 +507,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("burrow-vid-{}-{name}.mp4", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let status = Command::new("ffmpeg")
+        let status = media_command("ffmpeg")
             .args(["-v", "error", "-y"])
             .args([
                 "-f",
@@ -449,6 +601,52 @@ mod tests {
         let decoded = image::load_from_memory(&png).expect("snapshot should decode");
         assert_eq!((decoded.width(), decoded.height()), (320, 240));
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn precise_clip_renders_only_the_selected_range() {
+        let Some(path) = synth_video("clip-source", 4) else {
+            eprintln!("ffmpeg unavailable, skipping");
+            return;
+        };
+        let output =
+            std::env::temp_dir().join(format!("burrow-vid-{}-clip-output.mp4", std::process::id()));
+        let _ = std::fs::remove_file(&output);
+        render_clip(&path, &output, 1_000, 2_500, true).expect("render clip");
+        let info = probe(&output).unwrap().unwrap();
+        assert!(
+            (info.duration_ms - 1_500).abs() < 250,
+            "expected a 1.5s clip, got {}ms",
+            info.duration_ms
+        );
+        std::fs::remove_file(path).ok();
+        std::fs::remove_file(output).ok();
+    }
+
+    #[test]
+    fn bundled_encoder_renders_clips_at_both_source_boundaries() {
+        let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../vendor/ffmpeg");
+        if !bundled.join("ffmpeg.exe").is_file() {
+            return;
+        }
+        use_bundled_dir(bundled);
+        let path = synth_video("clip-boundary-source", 4).expect("synthetic source");
+        let duration = probe(&path).unwrap().unwrap().duration_ms;
+        for (index, (start, end)) in [(0, 1_500), (2_000, duration), (0, duration)]
+            .into_iter()
+            .enumerate()
+        {
+            let output = std::env::temp_dir().join(format!(
+                "burrow-boundary-{}-{index}.mp4",
+                std::process::id()
+            ));
+            render_clip(&path, &output, start, end, true).expect("bundled boundary export");
+            let info = probe(&output).unwrap().unwrap();
+            assert_eq!(info.codec, "h264");
+            assert!((info.duration_ms - (end - start)).abs() < 250);
+            std::fs::remove_file(output).ok();
+        }
+        std::fs::remove_file(path).ok();
     }
 
     #[test]

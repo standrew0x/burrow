@@ -107,6 +107,8 @@ pub struct AssetRow {
     /// The media file on the remote host. Present only while linked, and what
     /// the player streams from.
     pub remote_url: Option<String>,
+    /// Computed from the source as well for virtual clips; never persisted.
+    pub adaptive_stream: bool,
     /// The user's own note. `None` when unset; never an empty string.
     pub note: Option<String>,
     /// `YYYY-MM-DD` supplied by the source. X uses the post creation date.
@@ -114,6 +116,14 @@ pub struct AssetRow {
     /// X's opaque bookmark-timeline position. It preserves saved order but is
     /// deliberately not called a timestamp because X does not expose one.
     pub x_bookmark_sort_index: Option<String>,
+    /// Original linked video used by a non-destructive virtual clip.
+    pub clip_source_asset_id: Option<i64>,
+    /// Inclusive playback start for a virtual clip, in source milliseconds.
+    pub clip_start_ms: Option<i64>,
+    /// Exclusive playback end for a virtual clip, in source milliseconds.
+    pub clip_end_ms: Option<i64>,
+    /// X MP4 variant selected when the virtual clip was created.
+    pub clip_quality_url: Option<String>,
     pub imported_at: i64,
     pub swatches: Vec<Swatch>,
     /// Absolute path to the thumbnail, included on every row so the grid does
@@ -122,6 +132,9 @@ pub struct AssetRow {
     /// Absolute path to the stored original. Meaningless while linked -- the
     /// file is not there -- so the UI branches on `state` before using it.
     pub blob_path: String,
+    /// Original file outside Burrow. Removing this asset never removes it.
+    pub local_path: Option<String>,
+    pub source_available: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -154,6 +167,7 @@ struct Prepared {
     duration_ms: Option<i64>,
     original_name: Option<String>,
     swatches: Vec<Swatch>,
+    local_path: Option<String>,
 }
 
 /// Bytes read for format sniffing. Every container we care about declares
@@ -265,6 +279,24 @@ pub fn import_paths(
     conn: &mut Connection,
     paths: &[PathBuf],
 ) -> Result<ImportReport> {
+    import_paths_impl(lib, conn, paths, true)
+}
+
+/// Generated clips and downloaded media must survive their temporary inputs.
+pub fn import_owned_paths(
+    lib: &Library,
+    conn: &mut Connection,
+    paths: &[PathBuf],
+) -> Result<ImportReport> {
+    import_paths_impl(lib, conn, paths, false)
+}
+
+fn import_paths_impl(
+    lib: &Library,
+    conn: &mut Connection,
+    paths: &[PathBuf],
+    reference_videos: bool,
+) -> Result<ImportReport> {
     let mut report = ImportReport::default();
 
     // Dropped folders arrive as a single path; expand before anything else.
@@ -318,7 +350,7 @@ pub fn import_paths(
         let results: Vec<std::result::Result<Prepared, FailedImport>> = chunk
             .par_iter()
             .map(|(path, hash)| {
-                prepare_one(lib, path, hash).map_err(|e| FailedImport {
+                prepare_one(lib, path, hash, reference_videos).map_err(|e| FailedImport {
                     path: path.display().to_string(),
                     reason: e.to_string(),
                 })
@@ -341,8 +373,8 @@ pub fn import_paths(
         tx.execute(
             "INSERT INTO assets
                 (hash, kind, duration_ms, ext, mime, width, height, bytes,
-                 original_name, imported_at, state, content_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'local', ?1)",
+                 original_name, imported_at, state, content_hash, local_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'local', ?1, ?11)",
             rusqlite::params![
                 p.hash,
                 p.kind.as_str(),
@@ -354,6 +386,7 @@ pub fn import_paths(
                 p.bytes,
                 p.original_name,
                 imported_at,
+                p.local_path,
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -380,13 +413,23 @@ pub fn import_paths(
             original_name: p.original_name.clone(),
             source_url: None,
             remote_url: None,
+            adaptive_stream: false,
             note: None,
             posted_at: None,
             x_bookmark_sort_index: None,
+            clip_source_asset_id: None,
+            clip_start_ms: None,
+            clip_end_ms: None,
+            clip_quality_url: None,
             imported_at,
             swatches: p.swatches.clone(),
             thumb_path: lib.thumb_path(&p.hash).display().to_string(),
-            blob_path: lib.blob_path(&p.hash, &p.ext).display().to_string(),
+            blob_path: p
+                .local_path
+                .clone()
+                .unwrap_or_else(|| lib.blob_path(&p.hash, &p.ext).display().to_string()),
+            local_path: p.local_path.clone(),
+            source_available: true,
         });
     }
     tx.commit()?;
@@ -399,14 +442,14 @@ pub fn import_paths(
 /// Image formats declare themselves in their first few bytes, so a header
 /// sniff settles those cheaply. Anything else is offered to ffprobe, which is
 /// the only reliable way to tell a real .mp4 from something merely named one.
-fn prepare_one(lib: &Library, path: &Path, hash: &str) -> Result<Prepared> {
+fn prepare_one(lib: &Library, path: &Path, hash: &str, reference_video: bool) -> Result<Prepared> {
     let header = store::read_header(path, HEADER_SNIFF_BYTES)?;
 
     if let Some((ext, mime)) = image_ops::format_of(&header) {
         return prepare_image(lib, path, hash, ext, mime);
     }
     if let Some(info) = video::probe(path)? {
-        return prepare_video(lib, path, hash, info);
+        return prepare_video(lib, path, hash, info, reference_video);
     }
     Err(Error::Unsupported(path.to_path_buf()))
 }
@@ -432,6 +475,7 @@ fn prepare_image(
         duration_ms: None,
         original_name: file_name_of(path),
         swatches: palette_from_pixels(&image_ops::palette_samples(&image), PALETTE_SIZE),
+        local_path: None,
     };
 
     let thumb = image_ops::encode_webp(&image_ops::thumbnail(&image, THUMB_LONG_EDGE))?;
@@ -451,9 +495,10 @@ fn prepare_video(
     path: &Path,
     hash: &str,
     info: video::VideoInfo,
+    reference_video: bool,
 ) -> Result<Prepared> {
     let frame_png = video::extract_poster_frame(path, info.duration_ms)?;
-    prepare_video_from_frame(lib, path, hash, &info, &frame_png)
+    prepare_video_from_frame(lib, path, hash, &info, &frame_png, reference_video)
 }
 
 fn prepare_video_from_frame(
@@ -462,6 +507,7 @@ fn prepare_video_from_frame(
     hash: &str,
     info: &video::VideoInfo,
     frame_png: &[u8],
+    reference_video: bool,
 ) -> Result<Prepared> {
     // Container comes from the extension because ffprobe reports the codec,
     // not the wrapper, and the wrapper is what decides playability.
@@ -481,7 +527,14 @@ fn prepare_video_from_frame(
 
     // Streamed, never buffered -- this is the whole reason video forced the
     // hashing and blob paths off `fs::read`.
-    lib.copy_if_absent(&lib.blob_path(hash, &ext), path)?;
+    let canonical = std::fs::canonicalize(path).map_err(|e| Error::io(path, e))?;
+    let owned_root = std::fs::canonicalize(lib.root()).map_err(|e| Error::io(lib.root(), e))?;
+    let local_path = if reference_video && !canonical.starts_with(&owned_root) {
+        Some(canonical.display().to_string())
+    } else {
+        lib.copy_if_absent(&lib.blob_path(hash, &ext), path)?;
+        None
+    };
     lib.write_if_absent(&lib.thumb_path(hash), &thumb)?;
 
     Ok(Prepared {
@@ -501,10 +554,11 @@ fn prepare_video_from_frame(
         } else {
             frame.height()
         },
-        bytes: size,
+        bytes: if local_path.is_some() { 0 } else { size },
         duration_ms: Some(info.duration_ms),
         original_name: file_name_of(path),
         swatches,
+        local_path,
     })
 }
 
@@ -594,25 +648,49 @@ pub fn import_links(
     let mut ready: Vec<Ready> = Vec::with_capacity(links.len());
     let mut seen: HashSet<String> = HashSet::new();
     {
-        let mut exists = conn.prepare("SELECT 1 FROM assets WHERE remote_url = ?1")?;
+        let mut exists = conn.prepare(
+            "SELECT 1 FROM assets WHERE remote_url = ?1
+             OR (?2 IS NOT NULL AND source_url = ?2 AND clip_source_asset_id IS NULL)",
+        )?;
         // Current rows are keyed by the media URL. Older X-synced rows,
         // created before `remote_url` was introduced, only have their post
         // URL in `source_url`; check both identities so a legacy tombstone is
         // respected too.
-        let mut was_dismissed =
-            conn.prepare("SELECT 1 FROM dismissed WHERE remote_url = ?1 OR remote_url = ?2")?;
+        let mut was_dismissed = conn.prepare(
+            "SELECT 1 FROM dismissed WHERE remote_url = ?1 OR remote_url = ?2
+                          OR (?3 IS NOT NULL AND page_url = ?3)",
+        )?;
         for link in links {
+            // Instagram rotates signed CDN URLs. The canonical post, not that
+            // temporary signature, is the identity of its one imported video.
+            let instagram_page = reqwest::Url::parse(&link.page_url).ok().and_then(|url| {
+                crate::instagram::canonical_url(&url)
+                    .ok()
+                    .or_else(|| crate::vimeo::canonical_url(&url).ok())
+            });
+            let identity = instagram_page.as_deref().unwrap_or(&link.media_url);
             // Thrown away on purpose once already. Counted rather than silently
             // dropped: a skip nobody can see is the same as a sync that lost
             // things, which is exactly the complaint this feature answers.
-            if was_dismissed.exists(rusqlite::params![&link.media_url, &link.page_url])? {
+            if was_dismissed.exists(rusqlite::params![
+                &link.media_url,
+                &link.page_url,
+                &instagram_page
+            ])? {
                 report.dismissed += 1;
                 continue;
             }
             // Same URL twice in one batch, or already in the library.
-            let already = !seen.insert(link.media_url.clone())
-                || exists.exists(rusqlite::params![&link.media_url])?;
+            let already = !seen.insert(identity.to_string())
+                || exists.exists(rusqlite::params![&link.media_url, &instagram_page])?;
             if already {
+                if let Some(page) = instagram_page {
+                    conn.execute(
+                        "UPDATE assets SET remote_url = ?1
+                                  WHERE source_url = ?2 AND clip_source_asset_id IS NULL",
+                        rusqlite::params![&link.media_url, page],
+                    )?;
+                }
                 // A later X sync can enrich a link created by an older build,
                 // and refresh the saved-order position as the timeline moves.
                 if link.posted_at.is_some()
@@ -637,7 +715,7 @@ pub fn import_links(
                 continue;
             }
 
-            let hash = link_hash(&link.media_url);
+            let hash = link_hash(identity);
             match prepare_link_thumbnail(lib, &hash, &link) {
                 Ok((width, height, swatches)) => ready.push(Ready {
                     ext: ext_from_url(&link.media_url, link.kind),
@@ -713,13 +791,20 @@ pub fn import_links(
             original_name: r.link.title.clone(),
             source_url: Some(r.link.page_url.clone()),
             remote_url: Some(r.link.media_url.clone()),
+            adaptive_stream: crate::vimeo::is_hls(&r.link.media_url),
             note: None,
             posted_at: r.link.posted_at.clone(),
             x_bookmark_sort_index: r.link.x_bookmark_sort_index.clone(),
+            clip_source_asset_id: None,
+            clip_start_ms: None,
+            clip_end_ms: None,
+            clip_quality_url: None,
             imported_at,
             swatches: r.swatches.clone(),
             thumb_path: lib.thumb_path(&r.hash).display().to_string(),
             blob_path: lib.blob_path(&r.hash, &r.ext).display().to_string(),
+            local_path: None,
+            source_available: true,
         });
     }
     tx.commit()?;
@@ -1027,6 +1112,25 @@ pub fn delete_assets(
         return Ok(report);
     }
 
+    // Deleting a source also cascades to its virtual clips. Collect those rows
+    // explicitly first so their thumbnail files are removed as well instead
+    // of becoming small, permanent orphans beside the database.
+    let mut expanded_ids = Vec::new();
+    {
+        let mut children =
+            conn.prepare("SELECT id FROM assets WHERE clip_source_asset_id = ?1 ORDER BY id")?;
+        for id in asset_ids {
+            let clip_ids = children
+                .query_map([id], |row| row.get::<_, i64>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            expanded_ids.extend(clip_ids);
+            expanded_ids.push(*id);
+        }
+    }
+    let mut seen_ids = HashSet::new();
+    expanded_ids.retain(|id| seen_ids.insert(*id));
+    let snapshot_paths = crate::snapshots::paths_for_assets(lib, conn, &expanded_ids)?;
+
     // Collect what to unlink before the rows disappear.
     let mut doomed: Vec<(String, String, i64, Option<String>)> =
         Vec::with_capacity(asset_ids.len());
@@ -1035,12 +1139,12 @@ pub fn delete_assets(
     {
         let mut stmt = conn.prepare(
             "SELECT a.hash, a.ext, a.bytes, a.remote_url, a.source_url,
-                    a.original_name, x.relative_path
+                    a.original_name, x.relative_path, a.clip_source_asset_id
                FROM assets a
                LEFT JOIN x_download_paths x ON x.asset_id = a.id
               WHERE a.id = ?1",
         )?;
-        for id in asset_ids {
+        for id in &expanded_ids {
             let mut rows = stmt.query([id])?;
             if let Some(r) = rows.next()? {
                 doomed.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(6)?));
@@ -1048,10 +1152,15 @@ pub fn delete_assets(
                 // before that column was populated only have source_url, so
                 // retain the page URL as a fallback identity; otherwise the UI
                 // promises a dismissal that the database cannot record.
-                let page: Option<String> = r.get(4)?;
-                let remote = r.get::<_, Option<String>>(3)?.or_else(|| page.clone());
-                if let Some(remote) = remote {
-                    tombstones.push((remote, page, r.get(5)?));
+                // A virtual clip is only a view onto its source. Deleting the
+                // clip must not dismiss the original X post from future syncs.
+                let clip_source: Option<i64> = r.get(7)?;
+                if clip_source.is_none() {
+                    let page: Option<String> = r.get(4)?;
+                    let remote = r.get::<_, Option<String>>(3)?.or_else(|| page.clone());
+                    if let Some(remote) = remote {
+                        tombstones.push((remote, page, r.get(5)?));
+                    }
                 }
             }
         }
@@ -1062,7 +1171,7 @@ pub fn delete_assets(
     {
         // Swatches and board memberships cascade from the asset row.
         let mut stmt = tx.prepare("DELETE FROM assets WHERE id = ?1")?;
-        for id in asset_ids {
+        for id in &expanded_ids {
             report.deleted += stmt.execute([id])?;
         }
     }
@@ -1078,6 +1187,11 @@ pub fn delete_assets(
     }
     tx.commit()?;
 
+    for path in snapshot_paths {
+        if path.exists() && std::fs::remove_file(&path).is_err() {
+            report.orphaned_files.push(path.display().to_string());
+        }
+    }
     for (hash, ext, bytes, organised) in doomed {
         let blob = lib.blob_path(&hash, &ext);
         let thumb = lib.thumb_path(&hash);
@@ -1181,16 +1295,26 @@ pub fn list_assets(
 pub(crate) const ASSET_COLUMNS: &str =
     "SELECT id, hash, kind, duration_ms, ext, mime, width, height, bytes,
             original_name, source_url, imported_at, state, remote_url, note,
-            posted_at, x_bookmark_sort_index
+            posted_at, x_bookmark_sort_index, clip_source_asset_id,
+            clip_start_ms, clip_end_ms, clip_quality_url, local_path,
+            COALESCE(remote_url, (SELECT src.remote_url FROM assets src
+                                 WHERE src.id = assets.clip_source_asset_id))
      FROM assets";
 
 pub(crate) fn row_to_asset(lib: &Library, r: &rusqlite::Row) -> rusqlite::Result<AssetRow> {
     let hash: String = r.get(1)?;
     let ext: String = r.get(4)?;
+    let local_path: Option<String> = r.get(21)?;
+    let blob_path = local_path
+        .clone()
+        .unwrap_or_else(|| lib.blob_path(&hash, &ext).display().to_string());
+    let source_available = r.get::<_, String>(12)? == "linked" || Path::new(&blob_path).is_file();
     Ok(AssetRow {
         id: r.get(0)?,
         thumb_path: lib.thumb_path(&hash).display().to_string(),
-        blob_path: lib.blob_path(&hash, &ext).display().to_string(),
+        blob_path,
+        local_path,
+        source_available,
         hash,
         kind: MediaKind::from_str(&r.get::<_, String>(2)?),
         duration_ms: r.get(3)?,
@@ -1204,9 +1328,17 @@ pub(crate) fn row_to_asset(lib: &Library, r: &rusqlite::Row) -> rusqlite::Result
         imported_at: r.get(11)?,
         state: AssetState::from_str(&r.get::<_, String>(12)?),
         remote_url: r.get(13)?,
+        adaptive_stream: r
+            .get::<_, Option<String>>(22)?
+            .as_deref()
+            .is_some_and(crate::vimeo::is_hls),
         note: r.get(14)?,
         posted_at: r.get(15)?,
         x_bookmark_sort_index: r.get(16)?,
+        clip_source_asset_id: r.get(17)?,
+        clip_start_ms: r.get(18)?,
+        clip_end_ms: r.get(19)?,
+        clip_quality_url: r.get(20)?,
         swatches: Vec::new(),
     })
 }
@@ -1444,6 +1576,41 @@ pub(crate) fn asset_by_id(lib: &Library, conn: &Connection, id: i64) -> Result<O
     Ok(Some(asset))
 }
 
+pub fn relink_local_asset(
+    lib: &Library,
+    conn: &Connection,
+    id: i64,
+    path: &Path,
+) -> Result<AssetRow> {
+    let asset = asset_by_id(lib, conn, id)?
+        .ok_or_else(|| Error::Media("That item is no longer in the library.".into()))?;
+    if asset.local_path.is_none() {
+        return Err(Error::Media(
+            "Only references to original files can be relocated.".into(),
+        ));
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|e| Error::io(path, e))?;
+    if !canonical.is_file() {
+        return Err(Error::Media("Choose the original media file.".into()));
+    }
+    let expected: Option<String> =
+        conn.query_row("SELECT content_hash FROM assets WHERE id=?1", [id], |r| {
+            r.get(0)
+        })?;
+    if store::hash_file(&canonical)? != expected.as_deref().unwrap_or(&asset.hash) {
+        return Err(Error::Media(
+            "This is a different file. Choose the original file, or import this one separately."
+                .into(),
+        ));
+    }
+    conn.execute(
+        "UPDATE assets SET local_path=?1, bytes=0 WHERE id=?2",
+        rusqlite::params![canonical.display().to_string(), id],
+    )?;
+    asset_by_id(lib, conn, id)?
+        .ok_or_else(|| Error::Media("That item is no longer in the library.".into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1506,6 +1673,120 @@ mod tests {
             video_variants_json: None,
             thumbnail: png_bytes(64, 36, rgba),
         }
+    }
+
+    fn reference_fixture(fx: &mut Fixture, owned: bool) -> Option<(PathBuf, AssetRow)> {
+        let tools = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../vendor/ffmpeg");
+        video::use_bundled_dir(tools.clone());
+        if !video::tooling_available() {
+            return None;
+        }
+        let bundled = tools.join("ffmpeg.exe");
+        let executable = if bundled.is_file() {
+            bundled
+        } else {
+            PathBuf::from("ffmpeg")
+        };
+        let path = fx.dir.join("src").join("original video.mp4");
+        let mut command = std::process::Command::new(executable);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        assert!(command
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=320x180:r=10:d=1",
+                "-c:v",
+                "mpeg4"
+            ])
+            .arg(&path)
+            .status()
+            .expect("generate reference fixture")
+            .success());
+        let report = if owned {
+            import_owned_paths(&fx.lib, &mut fx.conn, std::slice::from_ref(&path))
+        } else {
+            import_paths(&fx.lib, &mut fx.conn, std::slice::from_ref(&path))
+        }
+        .expect("import reference fixture");
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        Some((path, report.imported[0].clone()))
+    }
+
+    #[test]
+    fn original_video_is_referenced_and_survives_removal_from_library() {
+        let mut fx = Fixture::new("external-video-delete");
+        let Some((path, asset)) = reference_fixture(&mut fx, false) else {
+            return;
+        };
+        assert_eq!(
+            asset.local_path.as_deref(),
+            Some(std::fs::canonicalize(&path).unwrap().to_str().unwrap())
+        );
+        assert_eq!(asset.bytes, 0);
+        assert!(!fx.lib.blob_path(&asset.hash, &asset.ext).exists());
+        assert!(fx.lib.thumb_path(&asset.hash).exists());
+        let loaded = asset_by_id(&fx.lib, &fx.conn, asset.id).unwrap().unwrap();
+        assert_eq!(loaded.blob_path, asset.blob_path);
+        assert!(loaded.source_available);
+        delete_assets(&fx.lib, &mut fx.conn, &[asset.id]).unwrap();
+        assert!(
+            path.is_file(),
+            "removing a reference must preserve the original"
+        );
+    }
+
+    #[test]
+    fn a_moved_original_can_be_relinked_without_changing_notes_or_boards() {
+        let mut fx = Fixture::new("external-video-relink");
+        let Some((path, asset)) = reference_fixture(&mut fx, false) else {
+            return;
+        };
+        let board = crate::boards::create_board(&fx.conn, "My videos").unwrap();
+        crate::boards::add_to_board(&mut fx.conn, board.id, &[asset.id]).unwrap();
+        set_note(&fx.conn, asset.id, "keep this note").unwrap();
+        let moved = fx.dir.join("src").join("renamed video.mp4");
+        std::fs::rename(&path, &moved).unwrap();
+        assert!(
+            !asset_by_id(&fx.lib, &fx.conn, asset.id)
+                .unwrap()
+                .unwrap()
+                .source_available
+        );
+        let unrelated = fx.dir.join("src").join("different.mp4");
+        std::fs::write(&unrelated, b"unrelated video").unwrap();
+        assert!(relink_local_asset(&fx.lib, &fx.conn, asset.id, &unrelated).is_err());
+        let relinked = relink_local_asset(&fx.lib, &fx.conn, asset.id, &moved).unwrap();
+        assert!(relinked.source_available);
+        assert_eq!(relinked.note.as_deref(), Some("keep this note"));
+        assert_eq!(
+            crate::boards::list_board_assets(&fx.lib, &fx.conn, board.id, 10, 0).unwrap()[0].id,
+            asset.id
+        );
+    }
+
+    #[test]
+    fn generated_video_survives_removing_its_temporary_input() {
+        let mut fx = Fixture::new("generated-video-owned");
+        let Some((path, asset)) = reference_fixture(&mut fx, true) else {
+            return;
+        };
+        assert!(asset.local_path.is_none());
+        std::fs::remove_file(path).unwrap();
+        assert!(Path::new(&asset.blob_path).is_file());
+        assert!(
+            asset_by_id(&fx.lib, &fx.conn, asset.id)
+                .unwrap()
+                .unwrap()
+                .source_available
+        );
     }
 
     #[test]
@@ -1592,6 +1873,64 @@ mod tests {
         .expect("import");
         assert!(again.imported.is_empty());
         assert_eq!(again.duplicates, 1);
+    }
+
+    #[test]
+    fn instagram_rotating_urls_do_not_duplicate_or_undo_dismissal() {
+        let mut fx = Fixture::new("instagram-identity");
+        let page = "https://www.instagram.com/reel/Da26ehHhZkI/";
+        let make_link = |signature| {
+            let mut link = pending(
+                &format!("https://video.fbcdn.net/reel.mp4?sig={signature}"),
+                MediaKind::Video,
+                [1, 2, 3, 255],
+            );
+            link.page_url = page.into();
+            link
+        };
+        let first = import_links(&fx.lib, &mut fx.conn, vec![make_link(1)]).unwrap();
+        let id = first.imported[0].id;
+        let repeat = import_links(&fx.lib, &mut fx.conn, vec![make_link(2)]).unwrap();
+        assert_eq!(repeat.duplicates, 1);
+        assert!(repeat.imported.is_empty());
+        assert_eq!(
+            asset_by_id(&fx.lib, &fx.conn, id)
+                .unwrap()
+                .unwrap()
+                .remote_url
+                .as_deref(),
+            Some("https://video.fbcdn.net/reel.mp4?sig=2")
+        );
+        delete_assets(&fx.lib, &mut fx.conn, &[id]).unwrap();
+        let dismissed = import_links(&fx.lib, &mut fx.conn, vec![make_link(3)]).unwrap();
+        assert_eq!(dismissed.dismissed, 1);
+        assert!(dismissed.imported.is_empty());
+    }
+
+    #[test]
+    fn vimeo_rotating_urls_keep_identity_and_dismissal() {
+        let mut fx = Fixture::new("vimeo-identity");
+        let make_link = |signature| {
+            let mut link = pending(
+                &format!("https://skyfire.vimeocdn.com/master.m3u8?sig={signature}"),
+                MediaKind::Video,
+                [1, 2, 3, 255],
+            );
+            link.page_url = "https://vimeo.com/769881316".into();
+            link
+        };
+        let first = import_links(&fx.lib, &mut fx.conn, vec![make_link(1)]).unwrap();
+        let id = first.imported[0].id;
+        assert!(first.imported[0].adaptive_stream);
+        let repeat = import_links(&fx.lib, &mut fx.conn, vec![make_link(2)]).unwrap();
+        assert_eq!(repeat.duplicates, 1);
+        let asset = asset_by_id(&fx.lib, &fx.conn, id).unwrap().unwrap();
+        assert!(asset.adaptive_stream);
+        assert!(asset.remote_url.unwrap().ends_with("sig=2"));
+        delete_assets(&fx.lib, &mut fx.conn, &[id]).unwrap();
+        let dismissed = import_links(&fx.lib, &mut fx.conn, vec![make_link(3)]).unwrap();
+        assert_eq!(dismissed.dismissed, 1);
+        assert!(dismissed.imported.is_empty());
     }
 
     #[test]
@@ -2328,11 +2667,8 @@ mod tests {
             "expected ~3000ms, got {duration}"
         );
 
-        // The original is copied, and a poster thumbnail exists beside it.
-        assert!(
-            fx.lib.blob_path(&asset.hash, "mp4").exists(),
-            "blob missing"
-        );
+        assert!(asset.local_path.is_some());
+        assert!(!fx.lib.blob_path(&asset.hash, "mp4").exists());
         assert!(fx.lib.thumb_path(&asset.hash).exists(), "thumb missing");
 
         // Colour search must work on video, which means the poster frame went

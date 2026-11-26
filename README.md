@@ -3,6 +3,20 @@
 A local-first visual reference manager for Windows. Capture, organize, and
 search design references without leaving the desktop.
 
+## Desktop 0.10.1
+
+X connection and bookmark sync support both the older Webpack client and X's newer ESM/Relay web app. Query IDs are discovered from public client modules at runtime; saved post dates, media qualities, bookmark order and folder paging are preserved. Existing saved X sessions continue to work when valid.
+
+Paste a public or accessible unlisted Vimeo video link into **Add link**. Burrow stores a preview first. Open it to stream without downloading, choose an available quality, take a video-frame snapshot, or save a virtual clip. Download saves an MP4 with its audio in the background. Private, password-protected and domain-restricted videos may require opening their source; Vimeo account/library sync is not part of this feature.
+
+To send references to Openboard on this Windows PC, update to Openboard 1.6.0, choose **Connect Burrow → Generate connection code** in its sidebar, then paste the code into **Openboard** in Burrow's sidebar. Select up to 100 references and choose **Send to Openboard**, or choose **Openboard** in the expanded viewer. Pick the destination board and send. The apps remain usable while the transfer runs.
+
+Local files are linked in place unless **Keep independent copies of local files** is selected. Independent copies survive removal of the Burrow original. Online references remain source links, and virtual clip ranges travel with them. Openboard's Vimeo player follows the range when Vimeo allows the embed; X and Instagram embeds may show the full post, with the intended range in the caption. No original files are moved or deleted. Retries do not add the same reference to the same board again.
+
+Pairing uses a revocable, append-only local connection, saved with Windows user encryption. No Openboard owner key or browser login is copied. Disconnect from either app when desired.
+
+Adaptive playback uses [hls.js](https://github.com/video-dev/hls.js), distributed under Apache 2.0. Its license is included at `licenses/hls.js-LICENSE.txt` in the Windows resources.
+
 ---
 
 ## Prerequisites
@@ -37,6 +51,8 @@ Run from the *parent* directory, with `burrow` as the project name. There is no
 
 ```bash
 npm install
+powershell -File scripts/fetch-ffmpeg.ps1
+powershell -File scripts/fetch-yt-dlp.ps1
 npm run tauri dev
 ```
 
@@ -47,6 +63,51 @@ git status --short
 ```
 
 `target/`, `node_modules/`, and `models/` must not appear.
+
+### Browsing the library
+
+Use the sidebar to switch between the library and your boards. The toolbar
+has gallery and list views, source filters, and sorting. Search within the
+current view by name, note, source, or hex colour; press **Ctrl + K** to
+focus search. **Ctrl-click** toggles a reference and **Shift-click** selects
+a range in the visible order. Use the selection bar to add items to a board.
+
+Choose **Add files**, drop files or folders into the app, or use **Add link**
+to paste one or more URLs. The sidebar's **X bookmarks** area manages the X
+connection and sync settings. Choose **Linked previews** for thumbnails
+and streaming, or **Downloaded originals** for offline files.
+
+In the expanded viewer, use the arrow buttons or keys to browse references.
+Use **W** and **E** to step a video by a frame. **Clip** opens the trim editor;
+**Start** and **End** set the exact boundaries, and **Back to viewer** closes
+the editor. Linked videos save virtual clips; downloaded videos render MP4s.
+
+### Instagram videos
+
+Paste a public Instagram Reel or video-post URL into **Add link**. Burrow
+saves its caption and thumbnail as a linked video: play it immediately in the
+expanded viewer, add it to boards, or choose **Download** for an offline copy.
+The video is not downloaded during import. Share-link tracking parameters are
+removed, and expired Instagram media URLs are refreshed when needed.
+
+This is public-link support, not account or saved-post sync. Private posts,
+Stories and videos Instagram requires a login to access are not supported.
+For carousel posts Burrow uses the first playable video. The Windows installer
+includes a version-pinned, hash-verified yt-dlp metadata helper and its license
+notices; it runs hidden in a background worker without reading browser cookies,
+user configuration or plugins. Developers fetch it with the command above.
+
+### Video screenshots
+
+Snapshots taken with **Shift + S** are automatically available in
+`%LOCALAPPDATA%\co.burrow.app\Screenshots`, named
+`Video name - HH-MM-SS.mmm.png`. The timestamp is the video playhead position,
+not the time of day. The same applies to downloaded and streamed videos.
+Open the folder from **Files → Screenshots** in the sidebar.
+Existing Burrow snapshots are organized on startup; other imported PNGs and
+VLC captures are left alone. Names that collide get a numeric suffix instead
+of overwriting files. The internal originals and all board references stay
+intact; on NTFS, readable files are hard links rather than duplicate storage.
 
 ## Repository decisions
 

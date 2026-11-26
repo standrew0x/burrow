@@ -10,6 +10,7 @@ import type {
   SyncOptions,
   SyncReport,
   VideoSnapshot,
+  ClipResult,
   XVideoQuality,
   XStatus,
 } from "./types";
@@ -19,6 +20,12 @@ export const listAssets = (limit?: number, offset?: number) =>
 
 export const importPaths = (paths: string[]) =>
   invoke<ImportReport>("import_paths", { paths });
+
+export const relinkLocalAsset = (assetId: number, path: string) =>
+  invoke<Asset>("relink_local_asset", { assetId, path });
+
+export const openLocalSource = (assetId: number) =>
+  invoke<void>("open_local_source", { assetId });
 
 export const searchAssets = (query: string, tolerance?: number, limit?: number) =>
   invoke<Asset[]>("search_assets", { query, tolerance, limit });
@@ -45,18 +52,20 @@ export const blobUrl = (asset: Asset) => convertFileSrc(asset.blobPath);
  * Where to play this reference from.
  *
  * A generic linked reference streams from the host that holds it; a local one
- * plays off disk. Linked X videos use Burrow's custom range proxy because
- * WebView2 is not dependable with X's CDN directly. `https:` remains for the
+ * plays off disk. Linked X/Instagram videos use Burrow's custom range proxy
+ * for reliable seeking, source headers and expiring links. `https:` remains for the
  * other pasted origins, which cannot be listed ahead of time.
  *
  * `img-src` is deliberately NOT widened to match. Thumbnails are fetched once
  * at import and cached locally, so browsing the grid contacts nobody; only
  * pressing play on a linked video reveals an IP address to its host.
  */
-const isXReference = (asset: Asset) => {
+const usesVideoProxy = (asset: Asset) => {
   try {
     const host = new URL(asset.sourceUrl ?? "").hostname.toLowerCase();
-    return ["x.com", "twitter.com", "mobile.x.com", "mobile.twitter.com"].includes(host);
+    return ["x.com", "twitter.com", "mobile.x.com", "mobile.twitter.com",
+      "instagram.com", "www.instagram.com", "m.instagram.com",
+      "vimeo.com", "www.vimeo.com", "player.vimeo.com"].includes(host);
   } catch {
     return false;
   }
@@ -65,7 +74,7 @@ const isXReference = (asset: Asset) => {
 export const playbackUrl = (asset: Asset, qualityUrl?: string | null) => {
   if (asset.state !== "linked") return blobUrl(asset);
   // Tauri turns this into the correct custom-protocol URL for each platform.
-  if (isXReference(asset) && asset.kind === "video") {
+  if (usesVideoProxy(asset) && asset.kind === "video") {
     const quality = qualityUrl ? `/${encodeURIComponent(qualityUrl)}` : "";
     return convertFileSrc(`/video/${asset.id}${quality}`, "burrowstream");
   }
@@ -161,6 +170,42 @@ export const captureRenderedVideoFrame = (
     boardId,
   });
 
+/** Saves an in/out range that continues streaming from its linked source. */
+export const createVirtualClip = (
+  assetId: number,
+  startMs: number,
+  endMs: number,
+  name?: string | null,
+  boardId?: number | null,
+  qualityUrl?: string | null,
+) =>
+  invoke<ClipResult>("create_virtual_clip", {
+    assetId,
+    startMs,
+    endMs,
+    name,
+    boardId,
+    qualityUrl,
+  });
+
+/** Renders a standalone MP4 from a downloaded video's selected range. */
+export const renderVideoClip = (
+  assetId: number,
+  startMs: number,
+  endMs: number,
+  name?: string | null,
+  boardId?: number | null,
+  precise = true,
+) =>
+  invoke<ClipResult>("render_video_clip", {
+    assetId,
+    startMs,
+    endMs,
+    name,
+    boardId,
+    precise,
+  });
+
 /** Real stream qualities exposed by X for a linked video, best first. */
 export const xVideoQualities = (assetId: number) =>
   invoke<XVideoQuality[]>("x_video_qualities", { assetId });
@@ -181,3 +226,13 @@ export const saveXSession = (authToken: string, ct0: string) =>
   invoke<XStatus>("save_x_session", { authToken, ct0 });
 
 export const clearXSession = () => invoke<XStatus>("clear_x_session");
+
+export type OpenboardBoard = { id: string; title: string };
+export type OpenboardStatus = { connected: boolean; running: boolean; port: number; detail: string };
+export type OpenboardReport = { boardId: string; boardTitle: string; added: number; duplicates: number };
+export const openboardStatus = () => invoke<OpenboardStatus>("openboard_status");
+export const pairOpenboard = (code: string, port: number) => invoke<OpenboardStatus>("openboard_pair", { code, port });
+export const openboardBoards = () => invoke<OpenboardBoard[]>("openboard_boards");
+export const disconnectOpenboard = () => invoke<void>("openboard_disconnect");
+export const sendToOpenboard = (assetIds: number[], boardId: string, copy: boolean) =>
+  invoke<OpenboardReport>("openboard_send", { assetIds, boardId, copy });

@@ -235,6 +235,39 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE assets ADD COLUMN video_variants_json TEXT;
     "#,
+    // --- v14: non-destructive virtual video clips ---
+    //
+    // A virtual clip owns no video bytes. It points at a linked source asset
+    // and stores only an in/out range plus the quality chosen when it was made.
+    // The row still lives in `assets`, so boards, notes, search, sorting and
+    // deletion keep using the same well-tested paths as every other reference.
+    r#"
+    ALTER TABLE assets ADD COLUMN clip_source_asset_id INTEGER
+        REFERENCES assets(id) ON DELETE CASCADE;
+    ALTER TABLE assets ADD COLUMN clip_start_ms INTEGER;
+    ALTER TABLE assets ADD COLUMN clip_end_ms INTEGER;
+    ALTER TABLE assets ADD COLUMN clip_quality_url TEXT;
+    CREATE INDEX assets_clip_source ON assets(clip_source_asset_id);
+    "#,
+    // --- v15: original files kept on their own drives ---
+    r#"
+    ALTER TABLE assets ADD COLUMN local_path TEXT;
+    CREATE INDEX assets_local_path ON assets(local_path) WHERE local_path IS NOT NULL;
+    "#,
+    // --- v16: readable video screenshot paths and provenance ---
+    r#"
+    CREATE TABLE video_snapshots (
+        id              INTEGER PRIMARY KEY,
+        asset_id        INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+        source_asset_id INTEGER REFERENCES assets(id) ON DELETE SET NULL,
+        position_ms     INTEGER NOT NULL CHECK(position_ms >= 0),
+        video_name      TEXT NOT NULL,
+        relative_path   TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        UNIQUE(asset_id, video_name, position_ms)
+    );
+    CREATE INDEX video_snapshots_asset ON video_snapshots(asset_id);
+    CREATE INDEX video_snapshots_source ON video_snapshots(source_asset_id);
+    "#,
 ];
 
 /// Opens a connection, applies pragmas, and migrates to the current schema.
@@ -316,6 +349,7 @@ mod tests {
             "asset_tags",
             "swatches",
             "x_download_paths",
+            "video_snapshots",
         ] {
             let n: i64 = conn
                 .query_row(
@@ -616,5 +650,37 @@ mod tests {
             .query_row("SELECT count(*) FROM swatches", [], |r| r.get(0))
             .unwrap();
         assert_eq!(remaining, 0, "foreign_keys pragma is not taking effect");
+    }
+
+    #[test]
+    fn an_existing_x_row_recovers_its_exact_post_time_from_the_snowflake() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure(&conn).unwrap();
+        for (i, sql) in MIGRATIONS.iter().enumerate().take(9) {
+            conn.execute_batch(&format!(
+                "BEGIN;\n{sql}\nPRAGMA user_version = {};\nCOMMIT;",
+                i + 1
+            ))
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO assets
+                (hash, ext, mime, width, height, bytes, imported_at, source_url, posted_at)
+             VALUES ('old-x', 'jpg', 'image/jpeg', 1, 1, 1, 1,
+                     'https://x.com/Lovable/status/2085043732903301438', '2026-08-05')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        let posted: String = conn
+            .query_row(
+                "SELECT posted_at FROM assets WHERE hash='old-x'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(posted, "2026-08-05T16:42:18.820Z");
     }
 }

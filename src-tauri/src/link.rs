@@ -166,7 +166,7 @@ fn is_public(ip: IpAddr) -> bool {
 ///
 /// The hop check is the point: validating only the URL the user pasted leaves
 /// an open door, because a public host is free to redirect to 127.0.0.1.
-fn client() -> Result<reqwest::blocking::Client> {
+pub(crate) fn client() -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(CONNECT_TIMEOUT)
@@ -190,6 +190,14 @@ fn client() -> Result<reqwest::blocking::Client> {
 /// endpoints with a cookieless client.
 pub fn resolve(url: &str) -> Result<Resolved> {
     let parsed = check_fetchable(url)?;
+
+    if crate::vimeo::is_page(&parsed) {
+        return crate::vimeo::resolve(&parsed);
+    }
+
+    if crate::instagram::is_instagram_page(&parsed) {
+        return crate::instagram::resolve(&parsed);
+    }
 
     // A link to a single X post.
     //
@@ -408,8 +416,11 @@ fn get_capped(http: &reqwest::blocking::Client, url: &str, cap: u64) -> Result<V
 pub fn download_to(url: &str, dest: &std::path::Path) -> Result<u64> {
     let parsed = check_fetchable(url)?;
     let http = client()?;
-    let resp = http
-        .get(parsed.as_str())
+    let mut request = http.get(parsed.as_str());
+    if crate::instagram::is_media_url(parsed.as_str()) {
+        request = request.header(reqwest::header::REFERER, "https://www.instagram.com/");
+    }
+    let resp = request
         .send()
         .map_err(|e| Error::Link(format!("could not fetch {url}: {e}")))?;
     if !resp.status().is_success() {
