@@ -27,7 +27,7 @@ use crate::ingest::MediaKind;
 const MAX_HTML_BYTES: u64 = 1024 * 1024;
 
 /// Cap on a fetched preview image.
-const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(45);
@@ -386,7 +386,7 @@ fn header_value(
         .map(str::to_string)
 }
 
-fn get_capped(http: &reqwest::blocking::Client, url: &str, cap: u64) -> Result<Vec<u8>> {
+pub(crate) fn get_capped(http: &reqwest::blocking::Client, url: &str, cap: u64) -> Result<Vec<u8>> {
     let resp = http
         .get(url)
         .send()

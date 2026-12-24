@@ -1,5 +1,5 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { MouseEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent } from "react";
 import type Hls from "hls.js";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
@@ -7,6 +7,7 @@ import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 
 import {
   addLinks,
+  addOnboardingExamples,
   addToBoard,
   createBoard,
   createVirtualClip,
@@ -30,6 +31,7 @@ import {
   blobUrl,
   removeFromBoard,
   renameBoard,
+  reorderBoards,
   renderVideoClip,
   searchAssets,
   setNote,
@@ -50,13 +52,20 @@ import type {
   Dismissed,
   DownloadReport,
   FailedImport,
+  ImportReport,
   SyncKinds,
   XStatus,
   XVideoQuality,
 } from "./types";
 import burrowMark from "../src-tauri/icons/128x128.png";
+import { BoardList } from "./BoardList";
 import { DialogHeader, Icon, Modal, Popover } from "./ui";
+import { Onboarding, FeatureHint } from "./GettingStarted";
+import { useOnboarding } from "./onboarding";
 import "./App.css";
+
+type CaptureBoard = Pick<Board, "id" | "name">;
+type CapturePlacement = { board: CaptureBoard; added: number; ids: number[]; pending: boolean };
 
 interface Notice {
   imported: number;
@@ -88,6 +97,10 @@ interface Notice {
   captured?: string;
   /** Present when a virtual or rendered video clip was created. */
   clipped?: string;
+  capture?: { kind: "files" | "links"; board: CapturePlacement | null; retryLinks?: string[] };
+  filing?: { action: "add" | "move" | "remove"; count: number; board: CaptureBoard };
+  /** Present when source links were copied to the clipboard. */
+  copied?: { links: number; references: number; withoutLink: number };
 }
 
 /** Anything that looks like a link the app could resolve. */
@@ -107,6 +120,37 @@ function urlsIn(text: string): string[] {
     .filter((s) => URL_PATTERN.test(s));
 }
 
+async function placeCapture(report: ImportReport, board: CaptureBoard | null): Promise<CapturePlacement | null> {
+  if (!board) return null;
+  const ids = [...new Set([...report.imported.map((asset) => asset.id), ...(report.reusedAssetIds ?? [])])];
+  if (ids.length === 0) return { board, ids, added: 0, pending: false };
+  try {
+    return { board, ids, added: await addToBoard(board.id, ids), pending: false };
+  } catch {
+    // The import already succeeded. Keep the original IDs so retrying only
+    // files the saved references, without fetching or copying them again.
+    return { board, ids, added: 0, pending: true };
+  }
+}
+
+/**
+ * The pages these references came from, ready to send to someone.
+ *
+ * Files added from this computer have no page to point at, so they are counted
+ * rather than listed.
+ */
+function sourceLinks(assets: Asset[]): { links: string[]; withoutLink: number } {
+  const links = new Set<string>();
+  let withoutLink = 0;
+  for (const asset of assets) {
+    const url = asset.sourceUrl ?? asset.remoteUrl;
+    if (!url) withoutLink += 1;
+    // Everything saved from one Behance project opens the same page.
+    else links.add(sourceLabel(url) === "Behance" ? url.replace(/#.*$/, "") : url);
+  }
+  return { links: [...links], withoutLink };
+}
+
 function sourceLabel(value: string | null): string | null {
   if (!value) return null;
   try {
@@ -118,6 +162,7 @@ function sourceLabel(value: string | null): string | null {
     if (host === "music.apple.com") return "Apple Music";
     if (host === "instagram.com" || host === "m.instagram.com") return "Instagram";
     if (host === "vimeo.com" || host === "player.vimeo.com") return "Vimeo";
+    if (host === "behance.net") return "Behance";
     if (["x.com", "twitter.com", "mobile.x.com", "mobile.twitter.com"].includes(host)) {
       return "X";
     }
@@ -179,8 +224,9 @@ const DEMO_IMPORT_PATHS = (import.meta.env.VITE_BURROW_DEMO_IMPORT_PATHS ?? "")
 const COLOR_TOLERANCE = 0.05;
 
 function normalizedColorQuery(value: string | null): string | null {
-  if (!value) return null;
-  const digits = value.trim().replace(/^#/, "");
+  const query = value?.trim();
+  if (!query?.startsWith("#")) return null;
+  const digits = query.slice(1);
   if (!/^(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(digits)) return null;
   return `#${digits.toLowerCase()}`;
 }
@@ -235,9 +281,11 @@ function formatFrameTime(ms: number): string {
 type SortKey = "added" | "name" | "posted" | "xSaved" | "kind" | "size" | "duration";
 type SortDirection = "asc" | "desc";
 type SourceFilter = "all" | "local" | "x" | "links";
+type MediaFilter = "all" | "image" | "video";
 type Theme = "light" | "dark";
 type ViewLayout = "grid" | "list";
 type BoardDialog = { kind: "create"; assetIds: number[] } | { kind: "rename"; board: Board };
+type BoardPicker = { assetIds: number[]; from: CaptureBoard | null };
 type Confirmation = {
   title: string;
   detail: string;
@@ -247,15 +295,18 @@ type Confirmation = {
   run: () => Promise<void>;
 };
 
-const SORT_OPTIONS: { key: SortKey; label: string }[] = [
-  { key: "added", label: "Date added to Burrow" },
-  { key: "name", label: "Name" },
-  { key: "posted", label: "Date posted on X" },
-  { key: "xSaved", label: "Saved order on X" },
-  { key: "kind", label: "Media type" },
-  { key: "size", label: "File size" },
-  { key: "duration", label: "Video duration" },
+const SORT_OPTIONS: { key: SortKey; label: string; short: string }[] = [
+  { key: "added", label: "Date added to Burrow", short: "Date added" },
+  { key: "name", label: "Name", short: "Name" },
+  { key: "posted", label: "Date posted on X", short: "Posted on X" },
+  { key: "xSaved", label: "X bookmark order", short: "X bookmark order" },
+  { key: "kind", label: "Media type", short: "Media type" },
+  { key: "size", label: "File size", short: "File size" },
+  { key: "duration", label: "Video duration", short: "Duration" },
 ];
+
+const SOURCE_LABELS: Record<SourceFilter, string> = { all: "All sources", local: "My files", x: "From X", links: "Other links" };
+const MEDIA_LABELS: Record<MediaFilter, string> = { all: "All media", image: "Images", video: "Videos" };
 
 const NAME_COLLATOR = new Intl.Collator(undefined, {
   numeric: true,
@@ -299,7 +350,12 @@ function formatSourceDate(value: string): string {
     : (value.includes("T") ? IMPORT_DATE : SOURCE_DATE).format(date);
 }
 
-function formatImportedDate(value: number): string {
+function mediaAvailability(asset: Asset): string {
+  if (asset.localPath) return asset.sourceAvailable ? "On drive" : "File missing";
+  return asset.state === "linked" ? "Online" : "Available offline";
+}
+
+function formatImportedDate(value: number, compact = false): string {
   // v9 stores microseconds. Accept older second/millisecond values as well so
   // an open view stays readable while its database migration completes.
   const milliseconds =
@@ -311,7 +367,7 @@ function formatImportedDate(value: number): string {
   const date = new Date(milliseconds);
   return Number.isNaN(date.getTime())
     ? "Unknown"
-    : IMPORT_DATE.format(date);
+    : (compact ? SOURCE_DATE : IMPORT_DATE).format(date);
 }
 
 function sourceGroup(asset: Asset): Exclude<SourceFilter, "all"> {
@@ -332,7 +388,8 @@ type GalleryProps = {
   layout: ViewLayout;
   sortKey: SortKey;
   onOpen: (event: MouseEvent, asset: Asset) => void;
-  onSelect: (event: MouseEvent, id: number) => void;
+  onSelect: (event: MouseEvent | ReactKeyboardEvent, id: number, fromId?: number) => void;
+  onSelectAll: () => void;
   onNote: (asset: Asset) => void;
   onDownload: (ids: number[]) => void;
   onColour: (hex: string) => void;
@@ -340,9 +397,48 @@ type GalleryProps = {
 
 // Playback time and dialog keystrokes change often. Keep the reference sheet
 // out of those renders, even when hundreds of cards are visible in the library.
-const LibraryGallery = memo(function LibraryGallery({ assets, selected, downloading, layout, sortKey, onOpen, onSelect, onNote, onDownload, onColour }: GalleryProps) {
+const LibraryGallery = memo(function LibraryGallery({ assets, selected, downloading, layout, sortKey, onOpen, onSelect, onSelectAll, onNote, onDownload, onColour }: GalleryProps) {
+  const gallery = useRef<HTMLElement>(null);
+  const [focusedId, setFocusedId] = useState<number | null>(null);
+  const firstId = assets[0]?.id;
+  const currentId = assets.some((asset) => asset.id === focusedId) ? focusedId : firstId;
+  const focusReference = (event: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    const asset = assets[index];
+    if ((event.ctrlKey || event.metaKey) && event.key === " ") {
+      event.preventDefault();
+      onSelect(event, asset.id);
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
+      event.preventDefault();
+      onSelectAll();
+      return;
+    }
+    let nextIndex: number;
+    switch (event.key) {
+      case "ArrowLeft": nextIndex = index - 1; break;
+      case "ArrowRight": nextIndex = index + 1; break;
+      case "ArrowUp":
+      case "ArrowDown": {
+        const columns = gallery.current ? getComputedStyle(gallery.current).gridTemplateColumns.split(" ").length : 1;
+        nextIndex = index + (event.key === "ArrowUp" ? -columns : columns);
+        break;
+      }
+      case "Home": nextIndex = 0; break;
+      case "End": nextIndex = assets.length - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    const next = assets[Math.max(0, Math.min(assets.length - 1, nextIndex))];
+    if (next.id === asset.id) return;
+    if (event.shiftKey) onSelect(event, next.id, asset.id);
+    const target = gallery.current?.querySelector<HTMLButtonElement>(`[data-preview-id="${next.id}"]`);
+    target?.focus({ preventScroll: true });
+    target?.closest(".tile")?.scrollIntoView({ block: "nearest" });
+  };
+
   return (
-    <section className={`grid${layout === "list" ? " grid--list" : ""}`} aria-label="References">
+    <section ref={gallery} className={`grid${layout === "list" ? " grid--list" : ""}`} aria-label="References">
       {assets.map((asset, index) => {
         const name = asset.originalName ?? asset.hash.slice(0, 12);
         const source = sourceLabel(asset.sourceUrl);
@@ -351,20 +447,23 @@ const LibraryGallery = memo(function LibraryGallery({ assets, selected, download
         const isClip = asset.clipSourceAssetId !== null;
         const artwork = isMusicSource(asset.sourceUrl);
         const checked = selected.has(asset.id);
+        const inTabOrder = currentId === asset.id;
+        const availability = mediaAvailability(asset);
         const date = sortKey === "posted" && asset.postedAt ? `Posted ${formatSourceDate(asset.postedAt)}`
-          : sortKey === "xSaved" && asset.xBookmarkSortIndex ? `X save #${index + 1}`
-          : sortKey === "added" ? `Added ${formatImportedDate(asset.importedAt)}` : null;
+          : sortKey === "added" ? `Added ${formatImportedDate(asset.importedAt, layout === "grid")}` : null;
         return (
           <figure className={`tile${checked ? " tile--selected" : ""}`} key={asset.id}>
             <div className="tile__visual">
               <div className="tile__media">
-                <button className="tile__preview" type="button" onClick={(event) => onOpen(event, asset)}
+                <button className="tile__preview" type="button" data-preview-id={asset.id} tabIndex={inTabOrder ? 0 : -1}
+                  onFocus={() => setFocusedId(asset.id)} onKeyDown={(event) => focusReference(event, index)}
+                  onClick={(event) => onOpen(event, asset)} aria-keyshortcuts="Control+Space Control+A"
                   title={`${isVideo ? "Play" : "View"} ${name}`} aria-label={`${isVideo ? "Play" : "View"} ${name}`}>
                   <img src={thumbUrl(asset)} alt="" loading="lazy" decoding="async" draggable={false} />
                   {isVideo && <span className="tile__duration"><Icon name="play" size={13} />
                     {asset.durationMs !== null ? formatDuration(asset.durationMs) : "Video"}</span>}
                 </button>
-                <button type="button" className="tile__select" aria-pressed={checked}
+                <button type="button" className="tile__select" tabIndex={-1} aria-pressed={checked}
                   aria-label={`${checked ? "Deselect" : "Select"} ${name}`} title={checked ? "Deselect" : "Select (Shift-click for a range)"}
                   onClick={(event) => onSelect(event, asset.id)}>
                   {checked && <Icon name="check" size={15} />}
@@ -373,7 +472,7 @@ const LibraryGallery = memo(function LibraryGallery({ assets, selected, download
               </div>
               {asset.swatches.length > 0 && <div className="palette" role="group" aria-label="Reference colours">
                 {asset.swatches.map((swatch, i) => (
-                  <button type="button" key={i} className="palette__swatch" style={{ background: swatch.hex, flexGrow: swatch.weight }}
+                  <button type="button" key={i} tabIndex={-1} className="palette__swatch" style={{ background: swatch.hex, flexGrow: swatch.weight }}
                     title={`Find similar colours: ${swatch.hex}`} aria-label={`Find references with colour ${swatch.hex}`}
                     onClick={() => onColour(swatch.hex)} />
                 ))}
@@ -381,35 +480,28 @@ const LibraryGallery = memo(function LibraryGallery({ assets, selected, download
             </div>
             <figcaption className="tile__meta">
               <div className="tile__text">
-                <button type="button" className="tile__name" title={name} onClick={(event) => onOpen(event, asset)}>{name}</button>
+                <button type="button" tabIndex={-1} className="tile__name" title={name} onClick={(event) => onOpen(event, asset)}>{name}</button>
                 <div className="tile__details">
-                  <span>{asset.width && asset.height ? `${asset.width} × ${asset.height}` : isVideo ? "Video" : "Image"}</span>
-                  {asset.localPath ? (
-                    <span className={asset.sourceAvailable ? "" : "tile__unavailable"} title={asset.localPath}>
-                      {asset.sourceAvailable ? "On drive" : "File unavailable"}
-                    </span>
-                  ) : isLinked ? (
-                    <span className="tile__linked"><Icon name="cloud" size={13} />{isClip ? "Virtual clip" : "Linked"}</span>
-                  ) : <span>{formatBytes(asset.bytes)}</span>}
-                  {source && asset.sourceUrl && (
-                    <button className="tile__source" type="button" title={`Open source on ${source}`}
-                      onClick={() => void openUrl(asset.sourceUrl!)}>{source}<Icon name="external" size={12} /></button>
-                  )}
+                  {source && <span className="tile__origin">{source}</span>}
+                  <span className={availability === "File missing" ? "tile__unavailable" : "tile__state"}>
+                    {isLinked && <Icon name="cloud" size={13} />}{availability}
+                  </span>
+                  {layout === "list" && asset.width > 0 && asset.height > 0 && <span>{asset.width} × {asset.height}</span>}
+                  {layout === "list" && asset.bytes > 0 && <span>{formatBytes(asset.bytes)}</span>}
                 </div>
-                {asset.note && <button className="tile__noteText" type="button" title={asset.note} onClick={() => onNote(asset)}>{asset.note}</button>}
               </div>
-              {date && <span className="tile__date" title={date}>{date}</span>}
+                {date && <span className="tile__date" title={sortKey === "added" ? formatImportedDate(asset.importedAt) : date}>{date}</span>}
               <div className="tile__actions">
                 {isLinked && !isClip && (
-                  <button type="button" className="iconButton" disabled={downloading.size > 0}
+                  <button type="button" tabIndex={-1} className="iconButton tile__download" disabled={downloading.size > 0}
                     title={artwork ? "Save cover artwork" : "Download for offline use"}
                     aria-label={`${artwork ? "Save artwork for" : "Download"} ${name}`} onClick={() => onDownload([asset.id])}>
                     {downloading.has(asset.id) ? <span className="spinner" /> : <Icon name="download" size={16} />}
                   </button>
                 )}
-                <button type="button" className={`iconButton${asset.note ? " tile__note--has" : ""}`}
-                  aria-label={asset.note ? `Edit note for ${name}` : `Add a note to ${name}`}
-                  title={asset.note ? "Edit note" : "Add note"} onClick={() => onNote(asset)}>
+                <button type="button" tabIndex={inTabOrder ? 0 : -1} className={`iconButton${asset.note ? " tile__note--has" : ""}`}
+                  aria-label={`Details for ${name}`}
+                  title="Details and note" onClick={() => onNote(asset)}>
                   <Icon name="note" size={16} />
                 </button>
               </div>
@@ -425,9 +517,11 @@ export default function App() {
   const [assets, setAssets] = useState<Asset[]>([]);
   const [boards, setBoards] = useState<Board[]>([]);
   const [loading, setLoading] = useState(true);
+  const [searching, setSearching] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [importingCount, setImportingCount] = useState<number | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
+  const [linksCopied, setLinksCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [root, setRoot] = useState("");
   const [viewing, setViewing] = useState<Asset | null>(null);
@@ -476,6 +570,9 @@ export default function App() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [linkOpen, setLinkOpen] = useState(false);
   const [linkError, setLinkError] = useState<string | null>(null);
+  const [linkBoardId, setLinkBoardId] = useState<number | null>(null);
+  const [linkFailures, setLinkFailures] = useState<FailedImport[]>([]);
+  const linkSession = useRef(0);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [openboardTargets, setOpenboardTargets] = useState<number[] | null>(null);
   const [openboardConnection, setOpenboardConnection] = useState<OpenboardStatus | null>(null);
@@ -488,6 +585,10 @@ export default function App() {
   const [openboardError, setOpenboardError] = useState<string | null>(null);
   const [openboardMessage, setOpenboardMessage] = useState<string | null>(null);
   const [boardDialog, setBoardDialog] = useState<BoardDialog | null>(null);
+  const [boardPicker, setBoardPicker] = useState<BoardPicker | null>(null);
+  const [boardPickerQuery, setBoardPickerQuery] = useState("");
+  const [boardPickerBusy, setBoardPickerBusy] = useState(false);
+  const [boardPickerError, setBoardPickerError] = useState<string | null>(null);
   const [boardName, setBoardName] = useState("");
   const [boardBusy, setBoardBusy] = useState(false);
   const [boardError, setBoardError] = useState<string | null>(null);
@@ -496,6 +597,8 @@ export default function App() {
   const searchInput = useRef<HTMLInputElement>(null);
   const assetRequest = useRef(0);
   const addingLinkRequest = useRef(false);
+  const importingRequest = useRef(false);
+  const [filingCapture, setFilingCapture] = useState(false);
 
   /** null = the whole library. */
   const [activeBoardId, setActiveBoardId] = useState<number | null>(null);
@@ -504,6 +607,8 @@ export default function App() {
   /** Reference whose note is open for editing, and the draft text. */
   const [editingNote, setEditingNote] = useState<Asset | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
+  const [noteSaving, setNoteSaving] = useState(false);
+  const [noteError, setNoteError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchFilter, setSearchFilter] = useState<string | null>(null);
   const [addingLinks, setAddingLinks] = useState(false);
@@ -516,6 +621,7 @@ export default function App() {
   const [sortKey, setSortKey] = useState<SortKey>("added");
   const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
+  const [mediaFilter, setMediaFilter] = useState<MediaFilter>("all");
   const [theme, setTheme] = useState<Theme>(() =>
     window.localStorage.getItem("burrow-theme") === "dark" ? "dark" : "light",
   );
@@ -523,11 +629,32 @@ export default function App() {
     window.localStorage.getItem("burrow-library-layout") === "list" ? "list" : "grid",
   );
   const selectionAnchor = useRef<number | null>(null);
+  const { status: onboarding, error: onboardingError, busy: onboardingBusy,
+    refresh: refreshOnboarding, act: onboardingAction, dismissTip, canShowTip } = useOnboarding(!DEMO_MODE);
+  const welcomeOpen = onboarding?.progress.mode === "welcome";
+  const boardProgress = boards.map(board => `${board.id}:${board.itemCount}`).join(",");
+  useEffect(() => {
+    if (onboarding?.progress.mode === "active") void refreshOnboarding();
+  }, [assets.length, boardProgress, onboarding?.progress.mode, refreshOnboarding]);
+  useEffect(() => {
+    if (viewing && onboarding?.progress.mode === "active" && !onboarding.progress.viewedReference) {
+      void onboardingAction({ type: "viewed" });
+    }
+  }, [viewing?.id, onboarding?.progress.mode, onboarding?.progress.viewedReference, onboardingAction]);
 
   const activeBoard = useMemo(
     () => boards.find((b) => b.id === activeBoardId) ?? null,
     [boards, activeBoardId],
   );
+  const captureBoard = showDismissed ? null : activeBoard;
+  const captureDestination = useRef<CaptureBoard | null>(null);
+  const listScope = useRef({ boardId: activeBoardId, query: searchFilter });
+  useLayoutEffect(() => { captureDestination.current = captureBoard; }, [captureBoard]);
+  useLayoutEffect(() => {
+    listScope.current = { boardId: activeBoardId, query: searchFilter };
+    // An older request must not commit between this render and the next fetch.
+    assetRequest.current += 1;
+  }, [activeBoardId, searchFilter]);
 
   const sortedAssets = useMemo(() => {
     const value = (asset: Asset): string | number | null => {
@@ -550,10 +677,9 @@ export default function App() {
       }
     };
 
-    const visible =
-      sourceFilter === "all"
-        ? assets
-        : assets.filter((asset) => sourceGroup(asset) === sourceFilter);
+    const visible = assets.filter((asset) =>
+      (sourceFilter === "all" || sourceGroup(asset) === sourceFilter)
+      && (mediaFilter === "all" || asset.kind === mediaFilter));
 
     return [...visible].sort((left, right) => {
       const a = value(left);
@@ -580,7 +706,7 @@ export default function App() {
       }
       return sortDirection === "asc" ? compared : -compared;
     });
-  }, [assets, sortDirection, sortKey, sourceFilter]);
+  }, [assets, sortDirection, sortKey, sourceFilter, mediaFilter]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -596,10 +722,14 @@ export default function App() {
     setSelected(new Set());
   }, []);
 
+  const filterSource = (value: SourceFilter) => { setSourceFilter(value); clearSelection(); };
+  const filterMedia = (value: MediaFilter) => { setMediaFilter(value); clearSelection(); };
+  const clearFilters = () => { setSourceFilter("all"); setMediaFilter("all"); clearSelection(); };
+
   const applySearch = useCallback((query: string) => {
     const next = query.trim() || null;
     if (next === searchFilter) return;
-    setLoading(true);
+    setSearching(true);
     setSearchFilter(next);
     clearSelection();
   }, [clearSelection, searchFilter]);
@@ -611,7 +741,7 @@ export default function App() {
   }, [applySearch, searchFilter, searchQuery, showDismissed]);
 
   useEffect(() => {
-    if (viewing || linkOpen || connectOpen || syncOpen || boardDialog || confirmation || shortcutsOpen || editingNote || openboardTargets) return;
+    if (welcomeOpen || viewing || linkOpen || connectOpen || syncOpen || boardDialog || boardPicker || confirmation || shortcutsOpen || editingNote || openboardTargets) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k" && !showDismissed) {
         event.preventDefault();
@@ -621,7 +751,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [viewing, linkOpen, connectOpen, syncOpen, boardDialog, confirmation, shortcutsOpen, editingNote, showDismissed, openboardTargets]);
+  }, [welcomeOpen, viewing, linkOpen, connectOpen, syncOpen, boardDialog, boardPicker, confirmation, shortcutsOpen, editingNote, showDismissed, openboardTargets]);
 
   useEffect(() => {
     const onFullscreenChange = () =>
@@ -762,36 +892,48 @@ export default function App() {
   }, []);
 
   const refresh = useCallback(async () => {
+    const { boardId, query } = listScope.current;
     const request = ++assetRequest.current;
     try {
       let next: Asset[];
-      if (activeBoardId !== null) {
-        if (searchFilter) {
+      if (boardId !== null) {
+        if (query) {
           const [items, matches] = await Promise.all([
-            listBoardAssets(activeBoardId, VIEW_LIMIT, 0),
-            searchAssets(searchFilter, COLOR_TOLERANCE, VIEW_LIMIT),
+            listBoardAssets(boardId, VIEW_LIMIT, 0),
+            searchAssets(query, COLOR_TOLERANCE, VIEW_LIMIT),
           ]);
           const ids = new Set(matches.map((asset) => asset.id));
           next = items.filter((asset) => ids.has(asset.id));
         } else {
-          next = await listBoardAssets(activeBoardId, VIEW_LIMIT, 0);
+          next = await listBoardAssets(boardId, VIEW_LIMIT, 0);
         }
-      } else if (searchFilter) {
-        next = await searchAssets(searchFilter, COLOR_TOLERANCE, VIEW_LIMIT);
+      } else if (query) {
+        next = await searchAssets(query, COLOR_TOLERANCE, VIEW_LIMIT);
       } else {
         next = await listAssets(VIEW_LIMIT, 0);
       }
-      if (request === assetRequest.current) setAssets(next);
+      if (request === assetRequest.current) {
+        setAssets(next);
+        setSelected((current) => {
+          if (current.size === 0) return current;
+          const ids = new Set(next.map((asset) => asset.id));
+          const visible = new Set([...current].filter((id) => ids.has(id)));
+          return visible.size === current.size ? current : visible;
+        });
+        if (selectionAnchor.current !== null && !next.some((asset) => asset.id === selectionAnchor.current)) {
+          selectionAnchor.current = null;
+        }
+      }
     } catch (e) {
       if (request === assetRequest.current) setError(String(e));
     } finally {
-      if (request === assetRequest.current) setLoading(false);
+      if (request === assetRequest.current) { setLoading(false); setSearching(false); }
     }
-  }, [activeBoardId, searchFilter]);
+  }, []);
 
   useEffect(() => {
     void refresh();
-  }, [refresh]);
+  }, [activeBoardId, searchFilter, refresh]);
 
   useEffect(() => {
     void refreshBoards();
@@ -869,13 +1011,19 @@ export default function App() {
     setSearchFilter(null);
     setSearchQuery("");
     setSourceFilter("all");
+    setMediaFilter("all");
     clearSelection();
     window.scrollTo(0, 0);
   }, [clearSelection]);
 
   const runImport = useCallback(
-    async (paths: string[]) => {
+    async (paths: string[], board: CaptureBoard | null) => {
       if (paths.length === 0) return;
+      if (importingRequest.current) {
+        setError("A file import is still running. Add these files again when it finishes.");
+        return;
+      }
+      importingRequest.current = true;
       setImportingCount(paths.length);
       setNotice(null);
       setError(null);
@@ -885,19 +1033,18 @@ export default function App() {
           imported: report.imported.length,
           duplicates: report.duplicates,
           failed: report.failed,
+          capture: { kind: "files", board: await placeCapture(report, board) },
         });
-        // A drop always lands in the library, so show it there rather than
-        // leaving the user staring at an unchanged board.
-        returnToLibrary();
         await refresh();
         await refreshBoards();
       } catch (e) {
         setError(String(e));
       } finally {
+        importingRequest.current = false;
         setImportingCount(null);
       }
     },
-    [refresh, refreshBoards, returnToLibrary],
+    [refresh, refreshBoards],
   );
 
   const locateOriginal = async (asset: Asset) => {
@@ -940,7 +1087,7 @@ export default function App() {
           setDragging(true);
         } else if (event.payload.type === "drop") {
           setDragging(false);
-          void runImport(event.payload.paths);
+          void runImport(event.payload.paths, captureDestination.current);
         } else {
           setDragging(false);
         }
@@ -958,16 +1105,22 @@ export default function App() {
   }, [runImport]);
 
   const runAddLinks = useCallback(
-    async (urls: string[]) => {
-      if (urls.length === 0 || addingLinkRequest.current) return;
+    async (urls: string[], board: CaptureBoard | null, session?: number) => {
+      if (urls.length === 0) return;
+      if (addingLinkRequest.current) {
+        setError("A link save is still running. Paste these links again when it finishes.");
+        return;
+      }
       addingLinkRequest.current = true;
       setAddingLinks(true);
       setError(null);
       setLinkError(null);
+      setLinkFailures([]);
       setNotice(null);
       try {
         const report = await addLinks(urls);
-        returnToLibrary();
+        const failedUrls = [...new Set(report.failed.map((failure) => failure.path).filter((path) => URL_PATTERN.test(path)))];
+        const placement = await placeCapture(report, board);
         setNotice({
           imported: report.imported.length,
           duplicates: report.duplicates,
@@ -976,20 +1129,38 @@ export default function App() {
           // tombstones were supposed to avoid rather than create.
           dismissed: report.dismissed,
           failed: report.failed,
+          capture: { kind: "links", board: placement, retryLinks: failedUrls },
         });
-        setLinkInput("");
-        setLinkOpen(false);
+        if (session !== undefined && session === linkSession.current) {
+          if (report.failed.length) {
+            setLinkInput((failedUrls.length ? failedUrls : urls).join("\n"));
+            setLinkFailures(report.failed);
+            setLinkError(report.imported.length
+              ? `${report.imported.length} saved. Check the remaining links and try again.`
+              : "Couldn’t save these links. Check the details and try again.");
+          } else {
+            setLinkInput("");
+            setLinkOpen(false);
+          }
+        }
         await refresh();
         await refreshBoards();
       } catch (e) {
-        setError(String(e));
-        setLinkError(String(e));
+        if (session !== undefined && session === linkSession.current) {
+          setLinkError("Couldn’t save the links. Try again when you’re ready.");
+          setLinkFailures([{ path: "", reason: String(e) }]);
+        } else {
+          setNotice({
+            imported: 0, duplicates: 0, failed: [{ path: "", reason: String(e) }],
+            capture: { kind: "links", board: board ? { board, ids: [], added: 0, pending: false } : null, retryLinks: urls },
+          });
+        }
       } finally {
         addingLinkRequest.current = false;
         setAddingLinks(false);
       }
     },
-    [refresh, refreshBoards, returnToLibrary],
+    [refresh, refreshBoards],
   );
 
   // Paste is the primary way links get in. Dragging a link cannot be caught:
@@ -1000,7 +1171,7 @@ export default function App() {
   // drops, which is the worse trade.
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
-      if (viewing || linkOpen || connectOpen || syncOpen || boardDialog || confirmation || shortcutsOpen || editingNote || openboardTargets) return;
+      if (welcomeOpen || viewing || linkOpen || connectOpen || syncOpen || boardDialog || boardPicker || confirmation || shortcutsOpen || editingNote || openboardTargets) return;
       const target = e.target as HTMLElement | null;
       // Never steal a paste aimed at a field — the cookie inputs and the link
       // box itself are all typed into.
@@ -1015,11 +1186,11 @@ export default function App() {
       const urls = urlsIn(e.clipboardData?.getData("text") ?? "");
       if (urls.length === 0) return;
       e.preventDefault();
-      void runAddLinks(urls);
+      void runAddLinks(urls, captureDestination.current);
     };
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }, [runAddLinks, viewing, linkOpen, connectOpen, syncOpen, boardDialog, confirmation, shortcutsOpen, editingNote, openboardTargets]);
+  }, [runAddLinks, welcomeOpen, viewing, linkOpen, connectOpen, syncOpen, boardDialog, boardPicker, confirmation, shortcutsOpen, editingNote, openboardTargets]);
 
   const runDownload = useCallback(
     async (ids: number[]): Promise<DownloadReport | null> => {
@@ -1051,12 +1222,14 @@ export default function App() {
   );
 
   const pickMedia = useCallback(async () => {
+    const board = captureDestination.current;
     if (DEMO_MODE) {
-      await runImport(DEMO_IMPORT_PATHS);
+      await runImport(DEMO_IMPORT_PATHS, board);
       return;
     }
     try {
       const selected = await openFileDialog({
+        title: board ? `Add files to ${board.name}` : "Add files to Burrow",
         multiple: true,
         directory: false,
         filters: [
@@ -1083,7 +1256,7 @@ export default function App() {
       });
       if (!selected) return;
       const paths = Array.isArray(selected) ? selected : [selected];
-      await runImport(paths);
+      await runImport(paths, board);
     } catch (e) {
       setError(String(e));
     }
@@ -1118,41 +1291,44 @@ export default function App() {
   const openNote = useCallback((asset: Asset) => {
     setEditingNote(asset);
     setNoteDraft(asset.note ?? "");
+    setNoteError(null);
   }, []);
 
   const cancelNote = () => {
+    if (noteSaving) return;
     setEditingNote(null);
     setNoteDraft("");
   };
 
   const saveNote = async (assetId: number) => {
-    const draft = noteDraft;
-    // Close first: the write is fast and local, and leaving the editor open
-    // until the round trip returns makes typing feel like it stuck.
-    setEditingNote(null);
-    setNoteDraft("");
+    if (noteSaving) return;
+    setNoteSaving(true);
+    setNoteError(null);
     try {
-      const stored = await setNote(assetId, draft);
-      // Patch in place rather than refetching the whole grid, which would
-      // scroll the user away from what they were annotating.
+      const stored = await setNote(assetId, noteDraft);
       setAssets((prev) =>
         prev.map((a) => (a.id === assetId ? { ...a, note: stored } : a)),
       );
+      setEditingNote(null);
+      setNoteDraft("");
       if (searchFilter) await refresh();
-    } catch (e) {
-      setError(String(e));
+    } catch {
+      setNoteError("Couldn’t save the note. Your edits are still here. Try again.");
+    } finally {
+      setNoteSaving(false);
     }
   };
 
-  const selectFromPointer = useCallback((event: MouseEvent, id: number) => {
+  const selectFromPointer = useCallback((event: MouseEvent | ReactKeyboardEvent, id: number, fromId?: number) => {
     event.stopPropagation();
     const additive = event.ctrlKey || event.metaKey;
-    const anchor = selectionAnchor.current;
+    const anchor = selectionAnchor.current ?? fromId;
 
-    if (event.shiftKey && anchor !== null) {
+    if (event.shiftKey && anchor !== undefined) {
       const anchorIndex = sortedAssets.findIndex((asset) => asset.id === anchor);
       const clickedIndex = sortedAssets.findIndex((asset) => asset.id === id);
       if (anchorIndex !== -1 && clickedIndex !== -1) {
+        selectionAnchor.current = anchor;
         const start = Math.min(anchorIndex, clickedIndex);
         const end = Math.max(anchorIndex, clickedIndex);
         const range = sortedAssets.slice(start, end + 1).map((asset) => asset.id);
@@ -1174,6 +1350,11 @@ export default function App() {
     selectionAnchor.current = id;
   }, [sortedAssets]);
 
+  const selectVisible = useCallback(() => {
+    selectionAnchor.current = sortedAssets[0]?.id ?? null;
+    setSelected(new Set(sortedAssets.map((asset) => asset.id)));
+  }, [sortedAssets]);
+
   const openViewer = useCallback((event: MouseEvent, asset: Asset) => {
     if (event.shiftKey || event.ctrlKey || event.metaKey) {
       selectFromPointer(event, asset.id);
@@ -1185,14 +1366,10 @@ export default function App() {
   }, [selectFromPointer]);
 
   const findColour = useCallback((hex: string) => {
-    if (activeBoardId !== null || searchFilter !== hex) setLoading(true);
-    setActiveBoardId(null);
-    setSourceFilter("all");
     setSearchQuery(hex);
-    setSearchFilter(hex);
-    clearSelection();
+    applySearch(hex);
     window.scrollTo(0, 0);
-  }, [activeBoardId, searchFilter, clearSelection]);
+  }, [applySearch]);
 
   const stepViewer = useCallback(
     (direction: -1 | 1) => {
@@ -1411,9 +1588,20 @@ export default function App() {
   const showBoard = (id: number | null) => {
     if (id !== activeBoardId || searchFilter) setLoading(true);
     setActiveBoardId(id);
+    setSearching(false);
     setSearchFilter(null);
     setSearchQuery("");
     setShowDismissed(false);
+    clearSelection();
+    window.scrollTo(0, 0);
+  };
+
+  const searchAllReferences = () => {
+    if (!searchQuery.trim()) return;
+    setLoading(true);
+    setSearching(true);
+    setActiveBoardId(null);
+    setSearchFilter(searchQuery.trim());
     clearSelection();
     window.scrollTo(0, 0);
   };
@@ -1452,7 +1640,6 @@ export default function App() {
       if (DEMO_MODE) {
         await new Promise((resolve) => window.setTimeout(resolve, 1200));
         const report = await importPaths(DEMO_X_PATHS);
-        returnToLibrary();
         setNotice({
           imported: report.imported.length,
           duplicates: report.duplicates,
@@ -1477,9 +1664,6 @@ export default function App() {
         kinds: syncKinds,
         download: syncDownload,
       });
-      // A sync always lands in the library, so show it there rather than
-      // leaving the user on a board that did not change.
-      returnToLibrary();
       setNotice({
         imported: report.imported,
         duplicates: report.duplicates,
@@ -1505,14 +1689,58 @@ export default function App() {
     }
   };
 
-  const addSelectionTo = async (boardId: number) => {
+  /** Copies one link per line. The viewer covers the notice, so it shows its own. */
+  const copyLinks = async (items: Asset[], announce = true) => {
+    const { links, withoutLink } = sourceLinks(items);
+    setError(null);
+    if (links.length > 0) {
+      try {
+        await navigator.clipboard.writeText(links.join("\n"));
+      } catch {
+        setError("Couldn’t copy to the clipboard. Please try again.");
+        return;
+      }
+      setLinksCopied(true);
+    }
+    if (announce) {
+      setNotice({ imported: 0, duplicates: 0, failed: [],
+        copied: { links: links.length, references: items.length - withoutLink, withoutLink } });
+    }
+  };
+
+  useEffect(() => {
+    if (!linksCopied) return;
+    const timer = window.setTimeout(() => setLinksCopied(false), 2000);
+    return () => window.clearTimeout(timer);
+  }, [linksCopied, viewing?.id]);
+
+  const openBoardPicker = (from: CaptureBoard | null = null) => {
+    setBoardPicker({ assetIds: [...selected], from });
+    setBoardPickerQuery("");
+    setBoardPickerError(null);
+  };
+
+  const chooseBoard = async (board: Board) => {
+    if (!boardPicker || boardPickerBusy) return;
+    setBoardPickerBusy(true);
+    setBoardPickerError(null);
     try {
-      await addToBoard(boardId, [...selected]);
+      const { from, assetIds } = boardPicker;
+      const count = from ? await moveToBoard(from.id, board.id, assetIds) : await addToBoard(board.id, assetIds);
       clearSelection();
+      setBoardPicker(null);
+      setNotice({ imported: 0, duplicates: 0, failed: [], filing: { action: from ? "move" : "add", count, board } });
+      window.requestAnimationFrame(() => {
+        if (document.activeElement === document.body && !document.querySelector("dialog[open]")) {
+          document.querySelector<HTMLButtonElement>('.tile__preview[tabindex="0"]')?.focus({ preventScroll: true });
+        }
+      });
       await refreshBoards();
-      if (activeBoardId !== null) await refresh();
-    } catch (e) {
-      setError(String(e));
+      await refresh();
+    } catch {
+      setBoardPickerError("Couldn’t file these references. Choose a board and try again.");
+    } finally {
+      setBoardPickerBusy(false);
     }
   };
 
@@ -1546,6 +1774,16 @@ export default function App() {
     }
   };
 
+  const saveBoardOrder = async (next: Board[]) => {
+    setBoards(next);
+    try {
+      await reorderBoards(next.map((board) => board.id));
+    } catch (e) {
+      setError(String(e));
+      await refreshBoards();
+    }
+  };
+
   const askDeleteBoard = (board: Board) => setConfirmation({
     title: "Delete board?",
     detail: `“${board.name}” will be removed. Its references will stay in your library.`,
@@ -1559,22 +1797,11 @@ export default function App() {
   });
 
   const removeSelectionFromBoard = async () => {
-    if (activeBoardId === null) return;
+    if (!activeBoard) return;
     try {
-      await removeFromBoard(activeBoardId, [...selected]);
+      const count = await removeFromBoard(activeBoard.id, [...selected]);
       clearSelection();
-      await refresh();
-      await refreshBoards();
-    } catch (e) {
-      setError(String(e));
-    }
-  };
-
-  const moveSelectionTo = async (toBoardId: number) => {
-    if (activeBoardId === null) return;
-    try {
-      await moveToBoard(activeBoardId, toBoardId, [...selected]);
-      clearSelection();
+      setNotice({ imported: 0, duplicates: 0, failed: [], filing: { action: "remove", count, board: activeBoard } });
       await refresh();
       await refreshBoards();
     } catch (e) {
@@ -1654,9 +1881,36 @@ export default function App() {
       .finally(() => setFoldersLoading(false));
   };
 
-  const openLinkDialog = () => {
+  const editLinks = (text: string, target: CaptureBoard | null) => {
+    linkSession.current += 1;
+    setLinkInput(text);
+    setLinkBoardId(target && boards.some((board) => board.id === target.id) ? target.id : null);
     setLinkError(null);
+    setLinkFailures([]);
     setLinkOpen(true);
+  };
+  const openLinkDialog = () => editLinks("", captureBoard);
+  const closeLinkDialog = () => {
+    linkSession.current += 1;
+    setLinkOpen(false);
+  };
+  const retryCaptureFiling = async () => {
+    const placement = notice?.capture?.board;
+    if (!placement?.pending || filingCapture) return;
+    setFilingCapture(true);
+    setError(null);
+    try {
+      const added = await addToBoard(placement.board.id, placement.ids);
+      setNotice((current) => current === notice && current?.capture
+        ? { ...current, capture: { ...current.capture, board: { ...placement, added, pending: false } } }
+        : current);
+      await refresh();
+      await refreshBoards();
+    } catch {
+      setError("The references are saved in your library. Burrow couldn’t add them to that board.");
+    } finally {
+      setFilingCapture(false);
+    }
   };
 
   const openStorageFolder = async (folder: "x" | "screenshots") => {
@@ -1669,18 +1923,26 @@ export default function App() {
   };
 
   const activeColorQuery = normalizedColorQuery(searchFilter);
+  const filtersApplied = sourceFilter !== "all" || mediaFilter !== "all";
   const referenceCount = sortedAssets.length;
   const viewTitle = showDismissed ? "Dismissed" : activeBoard?.name ?? "All references";
   const heading = showDismissed ? `${dismissed.length} kept out of sync`
-    : loading ? (searchFilter ? "Searching…" : "Loading…")
+    : searching ? "Searching…"
+    : loading ? "Loading…"
     : `${referenceCount.toLocaleString()} ${searchFilter ? (referenceCount === 1 ? "match" : "matches") : (referenceCount === 1 ? "reference" : "references")}`;
-  const operation = importingCount !== null
-    ? `Importing ${importingCount} file${importingCount === 1 ? "" : "s"}…`
-    : addingLinks ? "Adding links…"
-    : syncing ? "Syncing X bookmarks…"
-    : downloading.size ? `Downloading ${downloading.size}…`
-    : null;
+  const operation = [
+    importingCount !== null && (importingCount === 1 ? "Importing file or folder…" : `Importing ${importingCount} files or folders…`),
+    addingLinks && "Saving links…",
+    syncing && "Syncing X bookmarks…",
+    downloading.size > 0 && `Downloading ${downloading.size}…`,
+  ].filter(Boolean).join(" · ");
   const activeSort = SORT_OPTIONS.find((option) => option.key === sortKey)!;
+  const shownPlacement = notice?.capture?.board;
+  const captureBoardExists = Boolean(shownPlacement && boards.some((board) => board.id === shownPlacement.board.id));
+  const showSaved = (id: number | null) => { clearFilters(); showBoard(id); };
+  const boardOptions = boardPicker ? boards.filter((board) =>
+    board.id !== (boardPicker.from?.id ?? activeBoardId)
+    && board.name.toLocaleLowerCase().includes(boardPickerQuery.trim().toLocaleLowerCase())) : [];
   const viewerIndex = viewing ? sortedAssets.findIndex((asset) => asset.id === viewing.id) : -1;
   const syncDatesInvalid = Boolean(syncFrom && syncTo && syncFrom > syncTo);
   const showOpenboard = async (ids: number[]) => {
@@ -1725,6 +1987,32 @@ export default function App() {
   };
   const xConnectionLabel = xChecking ? "Checking…" : xState?.connected ? "Connected" : "Connect account";
 
+  const tryExamples = async () => {
+    if (importingCount !== null) return;
+    setImportingCount(3); setError(null);
+    try {
+      const report = await addOnboardingExamples();
+      setNotice({ imported: report.imported.length, duplicates: report.duplicates, failed: report.failed });
+      returnToLibrary();
+      await refresh(); await refreshBoards(); await refreshOnboarding();
+    } catch { setError("The examples couldn’t be added. Try again, or add your own files."); }
+    finally { setImportingCount(null); }
+  };
+  const createGuidedBoard = async () => {
+    try {
+      const ids = selected.size ? [...selected] : (await listAssets(1, 0)).map(asset => asset.id);
+      if (!ids.length) { setError("Save a reference first, then create a board."); return; }
+      editBoard({ kind: "create", assetIds: ids });
+    } catch { setError("Couldn’t open your references. Try creating the board again."); }
+  };
+  const openGuidedReference = async () => {
+    try {
+      const first = sortedAssets[0] ?? (await listAssets(1, 0))[0];
+      if (!first) { setError("Save a reference first, then open it here."); return; }
+      setError(null); setPlaybackFailed(false); setViewing(first);
+    } catch { setError("Couldn’t open that reference. Try again from the library."); }
+  };
+
   return (
     <div className={`app${dragging ? " app--dragging" : ""}`}>
       <aside className="rail" id="library-navigation" aria-label="Library navigation">
@@ -1754,24 +2042,8 @@ export default function App() {
               <Icon name="plus" size={16} />
             </button>
           </div>
-          <nav className="rail__nav" aria-labelledby="boards-heading">
-            {boards.length === 0 && <p className="rail__empty">Create a board to group references for a project.</p>}
-            {boards.map((board) => {
-              const active = !showDismissed && activeBoardId === board.id;
-              return (
-                <button type="button" className={`rail__item rail__item--board${active ? " rail__item--active" : ""}`}
-                  key={board.id} aria-current={active ? "page" : undefined} title={board.name} onClick={() => showBoard(board.id)}>
-                  {board.coverThumbPath ? (
-                    <img className="rail__cover" src={thumbUrl({ thumbPath: board.coverThumbPath } as Asset)} alt="" loading="lazy" />
-                  ) : (
-                    <span className="rail__cover rail__cover--empty"><Icon name="folder" size={14} /></span>
-                  )}
-                  <span className="rail__name">{board.name}</span>
-                  <span className="rail__count">{board.itemCount.toLocaleString()}</span>
-                </button>
-              );
-            })}
-          </nav>
+          <BoardList boards={boards} activeId={showDismissed ? null : activeBoardId} onOpen={showBoard}
+            onReorder={(next) => void saveBoardOrder(next)} onRename={(board) => editBoard({ kind: "rename", board })} onDelete={askDeleteBoard} />
         </div>
 
         <div className="rail__foot">
@@ -1812,10 +2084,16 @@ export default function App() {
               </Popover>
             )}
             <span className="rail__utilitiesSpacer" />
-            <button type="button" className="iconButton" title="Keyboard shortcuts" aria-label="Keyboard shortcuts"
-              aria-haspopup="dialog" onClick={() => { setShortcutsOpen(true); }}>
-              <Icon name="keyboard" />
-            </button>
+            <Popover label="Help" position="above" buttonClass="iconButton" trigger={<Icon name="help" />}>
+              {(close) => <>
+                <button type="button" className="popover__option" onClick={() => { close(); void onboardingAction({ type: "replay" }); }}>
+                  <Icon name="play" size={16} /> Getting started
+                </button>
+                <button type="button" className="popover__option" onClick={() => { close(); setShortcutsOpen(true); }}>
+                  <Icon name="keyboard" size={16} /> Keyboard shortcuts
+                </button>
+              </>}
+            </Popover>
             <button type="button" className="iconButton"
               onClick={() => setTheme((current) => current === "light" ? "dark" : "light")}
               aria-label={theme === "light" ? "Switch to dark mode" : "Switch to light mode"}
@@ -1826,7 +2104,7 @@ export default function App() {
         </div>
       </aside>
 
-      <main className={`main${selected.size ? " main--selecting" : ""}`} aria-label="Reference library">
+      <main className={`main${selected.size ? " main--selecting" : ""}${selected.size && canShowTip("selection") ? " main--selectionHint" : ""}`} aria-label="Reference library">
         <header className="bar">
           <div className="bar__heading">
             <div className="bar__identity">
@@ -1838,6 +2116,10 @@ export default function App() {
                 {(close) => <>
                   <button type="button" className="popover__option" onClick={() => { close(); editBoard({ kind: "rename", board: activeBoard }); }}>
                     <Icon name="edit" size={16} /> Rename board
+                  </button>
+                  <button type="button" className="popover__option" disabled={sortedAssets.length === 0}
+                    onClick={() => { close(); void copyLinks(sortedAssets); }}>
+                    <Icon name="copy" size={16} /> {sortedAssets.length < activeBoard.itemCount ? "Copy links shown" : "Copy all links"}
                   </button>
                   <button type="button" className="popover__option popover__option--danger" onClick={() => { close(); askDeleteBoard(activeBoard); }}>
                     <Icon name="trash" size={16} /> Delete board…
@@ -1852,7 +2134,8 @@ export default function App() {
                   <Icon name="link" /><span>Add link</span>
                 </button>
                 <button type="button" className="button button--primary bar__addFiles" aria-label="Add files"
-                  title="Add files" disabled={importingCount !== null} onClick={() => void pickMedia()}>
+                  title={captureBoard ? `Add files to ${captureBoard.name}` : "Add files to library"}
+                  disabled={importingCount !== null} onClick={() => void pickMedia()}>
                   <Icon name="plus" /><span>Add files</span>
                 </button>
               </div>
@@ -1875,19 +2158,26 @@ export default function App() {
                   </button>
                 ) : <kbd className="search__hint">Ctrl K</kbd>}
               </form>
-              <label className="bar__source" title="Filter by source">
-                <select value={sourceFilter} aria-label="Filter references by source" onChange={(event) => {
-                  setSourceFilter(event.target.value as SourceFilter);
-                  clearSelection();
-                }}>
-                  <option value="all">All sources</option>
-                  <option value="local">My files</option>
-                  <option value="x">From X</option>
-                  <option value="links">Other links</option>
-                </select>
-              </label>
+              <Popover label="Filter references" buttonClass={`button bar__filter${filtersApplied ? " bar__filter--active" : ""}`}
+                trigger={<><Icon name="filter" size={16} /><span>Filters</span></>}>
+                {() => <div className="filterFields">
+                  <label className="field"><span>Source</span>
+                    <select aria-label="Filter references by source" value={sourceFilter}
+                      onChange={(event) => filterSource(event.target.value as SourceFilter)}>
+                      {Object.entries(SOURCE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                    </select>
+                  </label>
+                  <label className="field"><span>Media</span>
+                    <select aria-label="Filter references by media type" value={mediaFilter}
+                      onChange={(event) => filterMedia(event.target.value as MediaFilter)}>
+                      {Object.entries(MEDIA_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                    </select>
+                  </label>
+                  {filtersApplied && <button type="button" className="button button--quiet" onClick={clearFilters}>Clear filters</button>}
+                </div>}
+              </Popover>
               <Popover label={`Sort references: ${activeSort.label}, ${directionLabel(sortKey, sortDirection)}`} buttonClass="button bar__sort"
-                trigger={<><Icon name="sort" size={17} /><span>Sort</span><Icon name={sortDirection === "asc" ? "arrowUp" : "arrowDown"} size={14} /></>}>
+                trigger={<><Icon name="sort" size={16} /><span>{activeSort.short}</span><Icon name={sortDirection === "asc" ? "arrowUp" : "arrowDown"} size={14} /></>}>
                 {(close) => <>
                   <p className="popover__heading">Sort by</p>
                   <div role="group" aria-label="Sort by">
@@ -1900,7 +2190,7 @@ export default function App() {
                       </button>
                     ))}
                   </div>
-                  {sortKey === "xSaved" && <p className="popover__hint">X provides the order of your bookmarks.</p>}
+                  {sortKey === "xSaved" && <p className="popover__hint">X provides bookmark order. The date you bookmarked a post is unavailable.</p>}
                   <div className="popover__divider" />
                   <button type="button" className="popover__option" onClick={() => setSortDirection((value) => value === "asc" ? "desc" : "asc")}
                     aria-label={`Reverse sort order: ${directionLabel(sortKey, sortDirection)}`}>
@@ -1917,8 +2207,32 @@ export default function App() {
               </div>
             </div>
           )}
+          {!showDismissed && (filtersApplied || (activeBoard && searchQuery.trim())) && (
+            <div className="bar__context">
+              {sourceFilter !== "all" && <button type="button" className="filterChip" onClick={() => filterSource("all")}
+                aria-label={`Remove source filter: ${SOURCE_LABELS[sourceFilter]}`}>{SOURCE_LABELS[sourceFilter]}<Icon name="close" size={13} /></button>}
+              {mediaFilter !== "all" && <button type="button" className="filterChip" onClick={() => filterMedia("all")}
+                aria-label={`Remove media filter: ${MEDIA_LABELS[mediaFilter]}`}>{MEDIA_LABELS[mediaFilter]}<Icon name="close" size={13} /></button>}
+              {activeBoard && searchQuery.trim() && <button type="button" className="button button--quiet bar__broaden"
+                onClick={searchAllReferences}>Search all references<Icon name="right" size={14} /></button>}
+            </div>
+          )}
           {operation && <div className="operation" role="status"><span className="spinner" />{operation}</div>}
         </header>
+
+        <Onboarding status={onboarding} error={onboardingError} busy={onboardingBusy}
+          blocked={Boolean(viewing || linkOpen || connectOpen || syncOpen || boardDialog || boardPicker || confirmation || shortcutsOpen || editingNote || openboardTargets)}
+          importing={importingCount !== null}
+          onStart={() => { void onboardingAction({ type: "start" }); }}
+          onSkip={() => { void onboardingAction({ type: "skip" }); }}
+          onFinish={() => { void onboardingAction({ type: "finish" }); }}
+          onRetry={() => { if (onboarding?.progress.mode === "skipped") void onboardingAction({ type: "skip" }); else void refreshOnboarding(); }}
+          onFiles={() => { void pickMedia(); }} onLink={openLinkDialog} onExamples={() => { void tryExamples(); }}
+          onBoard={() => { void createGuidedBoard(); }} onView={() => { void openGuidedReference(); }}
+          onX={openConnection} onOpenboard={() => { void showOpenboard([]); }} />
+        {searchQuery.trim() && canShowTip("search") && !showDismissed && (
+          <FeatureHint tip="search" onDismiss={dismissTip}>Search names, notes, accounts and links. Enter a hex colour such as <kbd>#3d6fb1</kbd> to find a matching palette.</FeatureHint>
+        )}
 
         {error && !viewing && (
           <div className="banner banner--error" role="alert">
@@ -1947,6 +2261,41 @@ export default function App() {
                   <> · {notice.dismissed} will not be re-synced</>
                 ) : null}
               </>
+            ) : notice.capture ? (
+              <>
+                {shownPlacement?.pending ? <span>Saved in the library. Couldn’t add to <strong>{shownPlacement.board.name}</strong>.</span>
+                  : shownPlacement && shownPlacement.added > 0 ? <span><strong>{shownPlacement.added}</strong> added to <strong>{shownPlacement.board.name}</strong></span>
+                  : shownPlacement && shownPlacement.ids.length > 0 ? <span>Already on <strong>{shownPlacement.board.name}</strong></span>
+                  : notice.imported > 0 ? <span><strong>{notice.imported}</strong> saved to the library</span>
+                  : notice.duplicates > 0 ? <span>Already in the library</span>
+                  : notice.failed.length > 0 ? <span>Couldn’t save {notice.capture.kind === "links" ? "these links" : "these files"}</span>
+                  : notice.dismissed ? <span>Previously dismissed links were skipped</span>
+                  : <span>No supported {notice.capture.kind} found</span>}
+                {notice.duplicates > 0 && notice.imported > 0 && <span>{notice.duplicates} already saved</span>}
+                {notice.dismissed && (notice.imported > 0 || notice.duplicates > 0) ? <span>{notice.dismissed} previously dismissed</span> : null}
+                {shownPlacement?.pending && captureBoardExists && <button type="button" className="button banner__action"
+                  disabled={filingCapture} onClick={() => void retryCaptureFiling()}>Retry adding to board</button>}
+                {(shownPlacement?.ids.length || notice.imported) ? (
+                  <button type="button" className="button button--quiet banner__action"
+                    onClick={() => showSaved(shownPlacement && !shownPlacement.pending && captureBoardExists ? shownPlacement.board.id : null)}>
+                    {shownPlacement && !shownPlacement.pending && captureBoardExists ? "View board" : "View library"}
+                  </button>
+                ) : null}
+                {!!notice.capture.retryLinks?.length && !linkOpen && <button type="button" className="button banner__action" disabled={addingLinks}
+                  onClick={() => editLinks(notice.capture!.retryLinks!.join("\n"), shownPlacement?.board ?? null)}>Edit failed links</button>}
+              </>
+            ) : notice.copied ? (
+              <>
+                {notice.copied.links > 0
+                  ? <span>Copied <strong>{notice.copied.links} link{notice.copied.links === 1 ? "" : "s"}</strong>
+                    {notice.copied.references > notice.copied.links && <> for {notice.copied.references} references</>}</span>
+                  : <span>No links to copy</span>}
+                {notice.copied.withoutLink > 0 && <span>· {notice.copied.withoutLink} added from this computer {notice.copied.withoutLink === 1 ? "has" : "have"} no link</span>}
+              </>
+            ) : notice.filing ? (
+              <span>{notice.filing.count > 0
+                ? <><strong>{notice.filing.count}</strong> {notice.filing.action === "remove" ? "removed from" : `${notice.filing.action === "move" ? "moved" : "added"} to`} <strong>{notice.filing.board.name}</strong></>
+                : <>Already on <strong>{notice.filing.board.name}</strong></>}</span>
             ) : notice.downloaded !== undefined ? (
               <>
                 <strong>{notice.downloaded}</strong> downloaded
@@ -1969,6 +2318,8 @@ export default function App() {
                   <> · {notice.dismissed} skipped (deleted before)</>
                 ) : null}
                 {notice.syncedFrom && <> · from {notice.syncedFrom}</>}
+                {notice.syncedFrom && activeBoard && <button type="button" className="button button--quiet banner__action"
+                  onClick={() => showSaved(null)}>View library</button>}
                 {/* The line that answers "why didn't it get everything?".
                     Without it, a limit and an exhausted list look identical. */}
                 {notice.stoppedBecause && (
@@ -1992,13 +2343,11 @@ export default function App() {
               <Icon name="close" size={15} />
             </button>
             {notice.failed.length > 0 && (
-              <ul className="banner__failures">
-                {notice.failed.slice(0, 8).map((f) => (
-                  <li key={f.path}>
-                    <code>{f.path}</code> — {f.reason}
-                  </li>
-                ))}
-              </ul>
+              <details className="banner__failures"><summary>View failure details</summary>
+                <ul className="captureFailures">{notice.failed.map((failure, index) => (
+                  <li key={index}>{failure.path && <strong>{failure.path}</strong>}{failure.reason}</li>
+                ))}</ul>
+              </details>
             )}
           </div>
         )}
@@ -2041,17 +2390,17 @@ export default function App() {
         ) : !referenceCount ? (
           <section className="empty">
             <div className="empty__mark"><Icon name={searchFilter ? "search" : activeBoard ? "folder" : "stack"} size={28} /></div>
-            <h2>{searchFilter ? "No matching references" : sourceFilter !== "all" ? "No references from this source" : activeBoard ? "This board is empty" : "Start your reference library"}</h2>
+            <h2>{searching ? "Searching…" : searchFilter ? "No matching references" : filtersApplied ? "No references match these filters" : activeBoard ? "This board is empty" : "Start your reference library"}</h2>
             <p>{searchFilter
               ? activeColorQuery ? "Try a nearby shade or clear your colour search." : "Try a shorter name, a different word, or a hex colour."
-              : sourceFilter !== "all" ? "Show all sources to see the rest of this view."
-              : activeBoard ? "Select references in your library, then choose Add to board."
+              : filtersApplied ? "Clear the filters to see every reference in this view."
+              : activeBoard ? "Drop files or paste a link here. You can also add existing references from your library."
               : "Drop images, videos, or a folder here. You can also paste a link to save a reference."}</p>
             <div className="empty__actions">
-              {searchFilter ? (
+              {searchFilter && !searching ? (
                 <button type="button" className="button" onClick={() => { setSearchQuery(""); applySearch(""); }}>Clear search</button>
-              ) : sourceFilter !== "all" ? (
-                <button type="button" className="button" onClick={() => setSourceFilter("all")}>Show all sources</button>
+              ) : searching ? null : filtersApplied ? (
+                <button type="button" className="button" onClick={clearFilters}>Clear filters</button>
               ) : activeBoard ? (
                 <button type="button" className="button" onClick={() => showBoard(null)}>Browse library</button>
               ) : (
@@ -2064,25 +2413,43 @@ export default function App() {
           </section>
         ) : (
           <LibraryGallery assets={sortedAssets} selected={selected} downloading={downloading} layout={viewLayout} sortKey={sortKey}
-            onOpen={openViewer} onSelect={selectFromPointer} onNote={openNote} onDownload={runDownload} onColour={findColour} />
+            onOpen={openViewer} onSelect={selectFromPointer} onSelectAll={selectVisible} onNote={openNote} onDownload={runDownload} onColour={findColour} />
         )}
       </main>
 
       {linkOpen && (
-        <Modal label="Add links" onClose={() => setLinkOpen(false)}>
-          <DialogHeader title="Add links" description="Save a reference without downloading the original." onClose={() => setLinkOpen(false)} />
-          <form className="dialog__form" onSubmit={(event) => { event.preventDefault(); void runAddLinks(urlsIn(linkInput)); }}>
+        <Modal label="Add links" onClose={closeLinkDialog}>
+          <DialogHeader title="Add links" description="Save a preview you can return to later." onClose={closeLinkDialog} />
+          <form className="dialog__form" onSubmit={(event) => {
+            event.preventDefault();
+            const board = boards.find((item) => item.id === linkBoardId) ?? null;
+            void runAddLinks(urlsIn(linkInput), board, linkSession.current);
+          }}>
             <label className="field">
               <span>Links</span>
               <textarea value={linkInput} data-autofocus rows={4} spellCheck={false} disabled={addingLinks}
                 placeholder="Paste one or more URLs" onChange={(event) => setLinkInput(event.target.value)} />
             </label>
-            <p className="fieldHint">Supports Vimeo videos, public Instagram videos, X posts, YouTube, Spotify, Apple Music, and media links.</p>
+            <label className="field">
+              <span>Save to</span>
+              <select value={linkBoardId ?? ""} disabled={addingLinks}
+                onChange={(event) => setLinkBoardId(event.target.value ? Number(event.target.value) : null)}>
+                <option value="">Library only</option>
+                {boards.map((board) => <option key={board.id} value={board.id}>{board.name}</option>)}
+              </select>
+            </label>
+            <p className="fieldHint">Behance projects, Vimeo, public Instagram videos, X posts, YouTube, Spotify, Apple Music, and direct media links.</p>
             {linkError && <p className="inlineError" role="alert">{linkError}</p>}
+            {!!linkFailures.length && <details className="formDetails">
+              <summary>Why saving failed</summary>
+              <ul className="captureFailures">{linkFailures.map((failure, index) => (
+                <li key={index}>{failure.path && <strong>{failure.path}</strong>}{failure.reason}</li>
+              ))}</ul>
+            </details>}
             <div className="dialog__actions">
-              <button className="button" type="button" onClick={() => setLinkOpen(false)}>{addingLinks ? "Close" : "Cancel"}</button>
+              <button className="button" type="button" onClick={closeLinkDialog}>{addingLinks ? "Keep browsing" : "Cancel"}</button>
               <button className="button button--primary" type="submit" disabled={addingLinks || !urlsIn(linkInput).length}>
-                {addingLinks ? "Adding…" : urlsIn(linkInput).length > 1 ? `Add ${urlsIn(linkInput).length} links` : "Add link"}
+                {addingLinks ? "Saving…" : linkFailures.length ? "Retry links" : urlsIn(linkInput).length > 1 ? `Save ${urlsIn(linkInput).length} links` : "Save link"}
               </button>
             </div>
           </form>
@@ -2112,19 +2479,98 @@ export default function App() {
         </Modal>
       )}
 
+      {boardPicker && (
+        <Modal label={boardPicker.from ? "Move to board" : "Add to board"} onClose={() => {
+          if (!boardPickerBusy) setBoardPicker(null);
+        }}>
+          <DialogHeader title={boardPicker.from ? "Move to board" : "Add to board"}
+            description={`${boardPicker.assetIds.length} selected reference${boardPicker.assetIds.length === 1 ? "" : "s"}`}
+            onClose={() => { if (!boardPickerBusy) setBoardPicker(null); }} />
+          <div className="boardPicker">
+            <label className="field"><span>Find a board</span>
+              <input type="search" data-autofocus value={boardPickerQuery} onChange={(event) => setBoardPickerQuery(event.target.value)}
+                placeholder="Search board names" disabled={boardPickerBusy} onKeyDown={(event) => {
+                  if (event.key === "Enter" && boardOptions.length === 1) {
+                    event.preventDefault();
+                    void chooseBoard(boardOptions[0]);
+                  }
+                }} />
+            </label>
+            {boardPickerError && <p className="inlineError" role="alert">{boardPickerError}</p>}
+            <div className="boardPicker__list" aria-label="Boards">
+              {boardOptions.length ? boardOptions.map((board) => (
+                <button type="button" key={board.id} className="boardPicker__option" onClick={() => void chooseBoard(board)}
+                  disabled={boardPickerBusy} title={board.name}>
+                  <span className="boardPicker__cover">{board.coverThumbPath
+                    ? <img alt="" src={thumbUrl({ thumbPath: board.coverThumbPath })} /> : <Icon name="folder" size={16} />}</span>
+                  <span className="boardPicker__name">{board.name}</span>
+                  <span className="boardPicker__count" aria-label={`${board.itemCount} references`}>{board.itemCount}</span>
+                  <Icon name="right" size={14} />
+                </button>
+              )) : <p className="fieldHint">{boardPickerQuery.trim() ? "No matching boards" : "No other boards yet"}</p>}
+            </div>
+            <div className="dialog__actions">
+              {!boardPicker.from && <button type="button" className="button dialog__secondary" disabled={boardPickerBusy}
+                onClick={() => { editBoard({ kind: "create", assetIds: boardPicker.assetIds }); setBoardPicker(null); }}>
+                <Icon name="plus" size={16} /> New board
+              </button>}
+              <button type="button" className="button button--quiet" disabled={boardPickerBusy}
+                onClick={() => setBoardPicker(null)}>{boardPickerBusy ? "Filing…" : "Cancel"}</button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
       {editingNote && (
-        <Modal label="Reference note" onClose={cancelNote}>
-          <DialogHeader title="Reference note" description={editingNote.originalName ?? "Untitled reference"} onClose={cancelNote} />
+        <Modal label="Reference details" onClose={cancelNote}>
+          <DialogHeader title="Reference details" onClose={cancelNote} />
+          <div className="referenceDetails">
+            <div className="referenceDetails__header">
+              <img src={thumbUrl(editingNote)} alt="" />
+              <div><h3>{editingNote.originalName ?? "Untitled reference"}</h3><p>{mediaAvailability(editingNote)}</p></div>
+            </div>
+            <dl className="referenceDetails__facts">
+              <div><dt>Added</dt><dd>{formatImportedDate(editingNote.importedAt)}</dd></div>
+              {editingNote.postedAt && <div><dt>Posted</dt><dd>{formatSourceDate(editingNote.postedAt)}</dd></div>}
+              {editingNote.width > 0 && editingNote.height > 0 && <div><dt>Dimensions</dt><dd>{editingNote.width} × {editingNote.height}</dd></div>}
+              {editingNote.bytes > 0 && <div><dt>File size</dt><dd>{formatBytes(editingNote.bytes)}</dd></div>}
+              <div><dt>Format</dt><dd>{editingNote.ext.toUpperCase()}</dd></div>
+              {editingNote.durationMs !== null && <div><dt>Duration</dt><dd>{formatDuration(editingNote.durationMs)}</dd></div>}
+            </dl>
+            {!!editingNote.swatches.length && <div className="referenceDetails__palette" role="group" aria-label="Search by a colour from this reference">
+              {editingNote.swatches.map((swatch, index) => (
+                <button key={index} type="button" className="button button--quiet" title={`Find similar colours: ${swatch.hex}`}
+                  aria-label={`Find references with colour ${swatch.hex}`} disabled={noteSaving || noteDraft !== (editingNote.note ?? "")}
+                  onClick={() => { cancelNote(); findColour(swatch.hex); }}>
+                  <span style={{ background: swatch.hex }} />
+                </button>
+              ))}
+            </div>}
+            {(editingNote.sourceUrl || editingNote.state === "linked") && <div className="referenceDetails__actions">
+              {editingNote.sourceUrl && <button type="button" className="button button--quiet referenceDetails__source"
+                onClick={() => { void openUrl(editingNote.sourceUrl!).catch(() => setNoteError("Couldn’t open the source link.")); }}>
+                <Icon name="external" size={16} /> Open source
+              </button>}
+              {editingNote.state === "linked" && editingNote.clipSourceAssetId === null && <button type="button" className="button"
+                disabled={downloading.size > 0 || noteSaving || noteDraft !== (editingNote.note ?? "")}
+                onClick={() => { cancelNote(); void runDownload([editingNote.id]); }}>
+                <Icon name="download" size={16} /> {isMusicSource(editingNote.sourceUrl) ? "Save artwork" : "Download"}
+              </button>}
+            </div>}
+          </div>
           <form className="dialog__form" onSubmit={(event) => { event.preventDefault(); void saveNote(editingNote.id); }}>
             <label className="field"><span>Note</span>
-              <textarea data-autofocus value={noteDraft} rows={5} placeholder="What would you like to remember?"
+              <textarea aria-label="Note" value={noteDraft} rows={3} placeholder="What would you like to remember?" disabled={noteSaving}
                 onChange={(event) => setNoteDraft(event.target.value)} onKeyDown={(event) => {
                   if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void saveNote(editingNote.id); }
                 }} />
             </label>
+            {noteError && <p className="inlineError" role="alert">{noteError}</p>}
             <div className="dialog__actions">
-              <button type="button" className="button" onClick={cancelNote}>Cancel</button>
-              <button type="submit" className="button button--primary">Save note</button>
+              <button type="button" className="button" disabled={noteSaving} onClick={cancelNote}>Close</button>
+              <button type="submit" className="button button--primary" disabled={noteSaving || noteDraft === (editingNote.note ?? "")}>
+                {noteSaving ? "Saving…" : "Save note"}
+              </button>
             </div>
           </form>
         </Modal>
@@ -2229,9 +2675,14 @@ export default function App() {
           <DialogHeader title="Keyboard shortcuts" onClose={() => setShortcutsOpen(false)} />
           <dl className="shortcuts">
             <div><dt>Search this view</dt><dd><kbd>Ctrl</kbd> <kbd>K</kbd></dd></div>
-            <div><dt>Paste a link into the library</dt><dd><kbd>Ctrl</kbd> <kbd>V</kbd></dd></div>
+            <div><dt>Save a link to this board or library</dt><dd><kbd>Ctrl</kbd> <kbd>V</kbd></dd></div>
+            <div><dt>Move between references in the library</dt><dd><kbd>←</kbd> <kbd>↑</kbd> <kbd>↓</kbd> <kbd>→</kbd></dd></div>
+            <div><dt>Open focused reference</dt><dd><kbd>Space</kbd> or <kbd>Enter</kbd></dd></div>
+            <div><dt>Toggle focused reference</dt><dd><kbd>Ctrl</kbd> <kbd>Space</kbd></dd></div>
+            <div><dt>Select all visible references</dt><dd><kbd>Ctrl</kbd> <kbd>A</kbd></dd></div>
             <div><dt>Toggle a reference in the selection</dt><dd><kbd>Ctrl</kbd> + click</dd></div>
             <div><dt>Select a range of references</dt><dd><kbd>Shift</kbd> + click</dd></div>
+            <div><dt>Move the focused board up or down</dt><dd><kbd>Alt</kbd> <kbd>↑</kbd> <kbd>↓</kbd></dd></div>
             <div><dt>Previous / next reference in the viewer</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd></div>
             <div><dt>Previous / next video frame</dt><dd><kbd>W</kbd> <kbd>E</kbd></dd></div>
             <div><dt>Save a video snapshot</dt><dd><kbd>Shift</kbd> <kbd>S</kbd></dd></div>
@@ -2242,99 +2693,44 @@ export default function App() {
 
       {selected.size > 0 && (
         <div className="tray" role="group" aria-label="Selected references">
-          <span className="tray__count">
+          <span className="tray__count" role="status">
             <Icon name="check" size={15} /> {selected.size} selected
           </span>
-          <button type="button" className="button" disabled={openboardBusy} onClick={() => void showOpenboard([...selected])}>
-            <Icon name="external" size={16} /> Send to Openboard
+          <button type="button" className="button button--primary" onClick={() => openBoardPicker()}>
+            <Icon name="folder" size={16} /> Add to board
           </button>
-
-          <select
-            className="tray__picker"
-            aria-label="Add selected references to board"
-            defaultValue=""
-            onChange={(e) => {
-              const value = e.target.value;
-              e.target.value = "";
-              if (value === "__new") editBoard({ kind: "create", assetIds: [...selected] });
-              else if (value) void addSelectionTo(Number(value));
-            }}
-          >
-            <option value="" disabled>
-              Add to board…
-            </option>
-            {boards.map((b) => (
-              <option key={b.id} value={b.id}>
-                {b.name}
-              </option>
-            ))}
-            <option value="__new">＋ New board…</option>
-          </select>
-
-          {/* Moving only makes sense from a board — from the library there is
-              no source to move out of, which is what "Add to board" is for. */}
-          {activeBoard && boards.length > 1 && (
-            <select
-              className="tray__picker"
-              aria-label="Move selected references to board"
-              defaultValue=""
-              onChange={(e) => {
-                const value = e.target.value;
-                e.target.value = "";
-                if (value) void moveSelectionTo(Number(value));
-              }}
-            >
-              <option value="" disabled>
-                Move to…
-              </option>
-              {boards
-                .filter((b) => b.id !== activeBoard.id)
-                .map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name}
-                  </option>
-                ))}
-            </select>
-          )}
-
-          {activeBoard && (
-            <button type="button" className="button" onClick={() => void removeSelectionFromBoard()}>
-              Remove from board
-            </button>
-          )}
-
-          {selectedLinked.length > 0 && (
-            <button
-              type="button"
-              className="button"
-              disabled={downloading.size > 0}
-              onClick={() => void runDownload(selectedLinked)}
-              title="Fetch the media for the linked references in this selection"
-            >
-              {downloading.size > 0
-                ? `Downloading ${downloading.size}…`
-                : `Download ${selectedLinked.length}`}
-            </button>
-          )}
-
-          <button
-            type="button"
-            className="button button--dangerText"
-            onClick={() => requestDelete(assets.filter((asset) => selected.has(asset.id)))}
-            title="Erase from the library and delete the stored files"
-          >
-            <Icon name="trash" size={16} /> Delete…
+          <button type="button" className="button" onClick={() => void copyLinks(sortedAssets.filter((asset) => selected.has(asset.id)))}>
+            <Icon name={linksCopied ? "check" : "copy"} size={16} /> {linksCopied ? "Copied" : "Copy links"}
           </button>
-
+          <Popover label="More selection actions" position="above" trigger={<><Icon name="more" size={16} /><span>More</span></>}>
+            {(close) => <>
+              {activeBoard && boards.length > 1 && <button type="button" className="popover__option"
+                onClick={() => { close(); openBoardPicker(activeBoard); }}><Icon name="folder" size={16} /> Move to another board</button>}
+              {activeBoard && <button type="button" className="popover__option"
+                onClick={() => { close(); void removeSelectionFromBoard(); }}><Icon name="archive" size={16} /> Remove from this board</button>}
+              <button type="button" className="popover__option" disabled={openboardBusy}
+                onClick={() => { close(); void showOpenboard([...selected]); }}><Icon name="external" size={16} /> Send to Openboard</button>
+              {selectedLinked.length > 0 && <button type="button" className="popover__option" disabled={downloading.size > 0}
+                onClick={() => { close(); void runDownload(selectedLinked); }}>
+                <Icon name="download" size={16} /> {downloading.size > 0 ? "Downloading…" : `Download ${selectedLinked.length}`}
+              </button>}
+              <div className="popover__divider" />
+              <button type="button" className="popover__option popover__option--danger"
+                onClick={() => { close(); requestDelete(assets.filter((asset) => selected.has(asset.id))); }}>
+                <Icon name="trash" size={16} /> Delete from library…
+              </button>
+            </>}
+          </Popover>
           <button type="button" className="button button--quiet tray__clear" onClick={clearSelection}>
             Clear
           </button>
+          {canShowTip("selection") && <FeatureHint tip="selection" onDismiss={dismissTip}>Use <kbd>Ctrl</kbd>-click to select separate references and <kbd>Shift</kbd>-click for a range. Add the selection to a board from here.</FeatureHint>}
         </div>
       )}
 
       {dragging && (
         <div className="dropzone">
-          <p><Icon name="plus" size={21} /> Drop to add references</p>
+          <p><Icon name="plus" size={21} /> {captureBoard ? `Drop to add to ${captureBoard.name}` : "Drop to add to the library"}</p>
         </div>
       )}
 
@@ -2354,6 +2750,9 @@ export default function App() {
                   <span>{viewing.clipSourceAssetId !== null ? "Virtual clip" : viewing.state === "linked" ? "Linked reference" : viewing.ext.toUpperCase()}</span>
                   {viewing.sourceUrl && <button type="button" className="player__source" onClick={() => void openUrl(viewing.sourceUrl!)}>
                     {sourceLabel(viewing.sourceUrl) ?? "Source"} <Icon name="external" size={13} />
+                  </button>}
+                  {viewing.sourceUrl && <button type="button" className="player__source" onClick={() => void copyLinks([viewing], false)}>
+                    {linksCopied ? "Link copied" : "Copy link"} <Icon name={linksCopied ? "check" : "copy"} size={13} />
                   </button>}
                 </div>
               </div>
@@ -2539,6 +2938,12 @@ export default function App() {
               </section>
             )}
 
+            {!clipOpen && canShowTip(viewing.kind === "video" ? "video" : "viewer") && (
+              <FeatureHint tip={viewing.kind === "video" ? "video" : "viewer"} onDismiss={dismissTip}>
+                {viewing.kind === "video" ? <><kbd>W</kbd> / <kbd>E</kbd> step a frame. <kbd>Shift + S</kbd> saves the video frame; Clip keeps a selected range.</>
+                  : <>Use the arrow keys to browse references. Full screen gives you a closer look.</>}
+              </FeatureHint>
+            )}
             <footer className="player__toolbar">
               {viewing.kind === "video" && isPlayableInline(viewing) && !playbackFailed &&
                 (!viewing.localPath || viewing.sourceAvailable) && (

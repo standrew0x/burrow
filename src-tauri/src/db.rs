@@ -268,6 +268,20 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX video_snapshots_asset ON video_snapshots(asset_id);
     CREATE INDEX video_snapshots_source ON video_snapshots(source_asset_id);
     "#,
+    // --- v17: local application preferences ---
+    r#"
+    CREATE TABLE app_preferences (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    "#,
+    // --- v18: boards in the order they were arranged ---
+    //
+    // NULL is a board nobody has placed. Those follow the placed ones by name,
+    // so a library looks the same until its boards are first rearranged.
+    r#"
+    ALTER TABLE boards ADD COLUMN position INTEGER;
+    "#,
 ];
 
 /// Opens a connection, applies pragmas, and migrates to the current schema.
@@ -350,6 +364,7 @@ mod tests {
             "swatches",
             "x_download_paths",
             "video_snapshots",
+            "app_preferences",
         ] {
             let n: i64 = conn
                 .query_row(

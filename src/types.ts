@@ -106,6 +106,8 @@ export interface FailedImport {
 export interface ImportReport {
   imported: Asset[];
   duplicates: number;
+  /** IDs of existing references matched by this import. */
+  reusedAssetIds?: number[];
   /** Skipped because they had been deleted from the library before. */
   dismissed: number;
   failed: FailedImport[];
@@ -133,6 +135,17 @@ export interface Board {
   /** Thumbnail of the newest item; null for an empty board. */
   coverThumbPath: string | null;
 }
+
+export type OnboardingMode = "welcome" | "active" | "skipped" | "complete";
+export type OnboardingTip = "selection" | "search" | "viewer" | "video";
+export interface OnboardingStatus {
+  progress: { mode: OnboardingMode; viewedReference: boolean; dismissedTips: OnboardingTip[] };
+  hasReferences: boolean;
+  hasBoards: boolean;
+  hasBoardReferences: boolean;
+}
+export type OnboardingAction = { type: "start" | "skip" | "replay" | "finish" | "viewed" }
+  | { type: "dismissTip"; tip: OnboardingTip };
 
 export interface DeleteReport {
   deleted: number;

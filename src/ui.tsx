@@ -10,15 +10,19 @@ const icons = {
   chevron: <path d="m6 9 6 6 6-6" />,
   close: <path d="m6 6 12 12M18 6 6 18" />,
   cloud: <path d="M6.5 18a4.5 4.5 0 0 1-.2-9A6 6 0 0 1 18 10a4 4 0 1 1 0 8Z" />,
+  copy: <><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" /></>,
+  down: <path d="M12 4v16m-6-6 6 6 6-6" />,
   download: <path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4" />,
   edit: <path d="m14 5 5 5M5 19l4-.8L20 7l-3-3L6 15l-1 4Z" />,
   external: <path d="M13 4h7v7m0-7-9 9m7 1v6H4V6h6" />,
+  filter: <path d="M4 6h16M7 12h10m-7 6h4" />,
   folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />,
   frameBack: <path d="M6 5v14m12-13L9 12l9 6Z" />,
   frameNext: <path d="M18 5v14M6 6l9 6-9 6Z" />,
   fullscreen: <path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5" />,
   fullscreenExit: <path d="M9 4v5H4m16 0h-5V4m0 16v-5h5M4 15h5v5" />,
   grid: <path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z" />,
+  help: <><circle cx="12" cy="12" r="9" /><path d="M9.5 9a2.5 2.5 0 0 1 5 .5c0 1.5-2.5 2-2.5 3.5M12 17h.01" /></>,
   image: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="m3 16 5-5 4 4 4-5 5 6" /><circle cx="8" cy="8" r=".7" /></>,
   keyboard: <><rect x="2.5" y="6" width="19" height="12" rx="2" /><path d="M6 10h.01m4 0h.01m4 0h.01m4 0h.01M7 14h10" /></>,
   left: <path d="m14 6-6 6 6 6" />,
@@ -38,6 +42,7 @@ const icons = {
   sun: <><circle cx="12" cy="12" r="4" /><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M19 5l-1.4 1.4M6.4 17.6 5 19" /></>,
   sync: <path d="M20 4v5h-5m5 0a8.5 8.5 0 0 0-14-3M4 20v-5h5m-5 0a8.5 8.5 0 0 0 14 3" />,
   trash: <path d="M3 6h18M9 6V3h6v3M6 6l1 14h10l1-14M10 10v6m4-6v6" />,
+  up: <path d="M12 20V4m-6 6 6-6 6 6" />,
   video: <><rect x="3" y="6" width="13" height="12" rx="2" /><path d="m16 10 5-3v10l-5-3" /></>,
   warning: <><path d="m12 3 10 17H2L12 3ZM12 9v4" /><path d="M12 17h.01" /></>,
   x: <path d="M4 4h4l12 16h-4L4 4Zm0 16 7-8m2-2 7-6" />,
@@ -93,6 +98,61 @@ export function Popover({ label, trigger, children, align = "end", position = "b
         {trigger}
       </button>
       {open && <div id={id} className={`popover__panel popover__panel--${align} popover__panel--${position}`}>{children(close)}</div>}
+    </div>
+  );
+}
+
+/** A menu opened at a point, such as where the right mouse button was pressed. */
+export function ContextMenu({ label, x, y, onClose, children }: {
+  label: string;
+  x: number;
+  y: number;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const root = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+
+  useLayoutEffect(() => {
+    const node = root.current;
+    if (!node) return;
+    const previous = document.activeElement;
+    // Keep the whole menu on screen, whichever corner it was opened in.
+    node.style.left = `${Math.max(8, Math.min(x, window.innerWidth - node.offsetWidth - 8))}px`;
+    node.style.top = `${Math.max(8, Math.min(y, window.innerHeight - node.offsetHeight - 8))}px`;
+    node.querySelector<HTMLElement>("button:not(:disabled)")?.focus();
+
+    const onPointerDown = (event: PointerEvent) => {
+      if (!node.contains(event.target as Node)) close.current();
+    };
+    const onLeave = () => close.current();
+    document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("resize", onLeave);
+    window.addEventListener("blur", onLeave);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("resize", onLeave);
+      window.removeEventListener("blur", onLeave);
+      if (node.contains(document.activeElement) && previous instanceof HTMLElement) previous.focus();
+    };
+  }, [x, y]);
+
+  return (
+    <div ref={root} role="menu" aria-label={label} className="popover__panel contextMenu" onKeyDown={(event) => {
+      if (event.key === "Escape" || event.key === "Tab") {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        event.stopPropagation();
+        const items = [...event.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled)")];
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        items[(items.indexOf(document.activeElement as HTMLElement) + step + items.length) % items.length]?.focus();
+      }
+    }}>
+      {children}
     </div>
   );
 }

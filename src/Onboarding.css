@@ -1,0 +1,60 @@
+.welcome { max-width: 640px; }
+.welcome__body { padding: 0 24px 12px; }
+.welcome__studies { display: flex; gap: 10px; margin: 0 0 22px; }
+.welcome__studies img { width: calc((100% - 20px) / 3); aspect-ratio: 3 / 2; object-fit: cover; border-radius: 7px; }
+.welcome h3 { margin: 0 0 9px; font-size: 24px; line-height: 1.2; letter-spacing: -.025em; }
+.welcome__body > p { max-width: 62ch; margin: 0 0 16px; color: var(--muted); }
+.welcome__body .welcome__local { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--ink); }
+.welcome__local svg { flex: none; color: var(--muted); }
+.welcome__path { display: flex; flex-wrap: wrap; gap: 8px 22px; padding: 15px 0 0; margin: 20px 0 4px; list-style-position: inside; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+.welcome__actions { padding: 12px 24px 8px; }
+.welcome__replay { margin: 0; padding: 4px 24px 18px; font-size: 11.5px; color: var(--muted); text-align: right; }
+.gettingStarted { margin: 20px var(--edge) 0; padding: 16px 20px 12px; background: var(--surface); border: 1px solid var(--line-strong); border-radius: 12px; }
+.gettingStarted__heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.gettingStarted__heading > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 12px; }
+.gettingStarted h2 { margin: 2px 0 0; font-size: 18px; line-height: 1.25; }
+.gettingStarted__heading span { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.gettingStarted__steps { display: flex; gap: 20px; list-style: none; margin: 16px 0; padding: 0; }
+.guideStep { display: flex; flex: 1 1 0; min-width: 0; align-items: flex-start; gap: 9px; }
+.guideStep__status { display: grid; place-items: center; flex: none; width: 20px; height: 20px; margin-top: 1px; border: 1px solid var(--line-strong); border-radius: 5px; color: var(--accent); }
+.guideStep--done .guideStep__status { background: var(--accent-soft); border-color: transparent; }
+.guideStep__body { min-width: 0; }
+.guideStep h3 { margin: 1px 0 6px; font-size: 13px; font-weight: 650; }
+.guideStep p { margin: 0 0 10px; font-size: 12px; color: var(--muted); max-width: 40ch; }
+.guideStep__actions { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.guideStep .button { min-height: 31px; font-size: 12px; padding: 5px 8px; }
+.gettingStarted__connections { display: grid; gap: 12px; padding-top: 16px; margin: 16px 0; border-top: 1px solid var(--line); }
+.gettingStarted__connections h3 { font-size: 13px; margin: 0 0 3px; }
+.gettingStarted__connections p { color: var(--muted); font-size: 12px; margin: 0; max-width: 65ch; }
+.gettingStarted__connection { display: flex; align-items: center; gap: 11px; }
+.gettingStarted__connection > div { flex: 1; }
+.gettingStarted__connection > svg { flex: none; color: var(--muted); }
+.gettingStarted__connection strong { display: block; margin-bottom: 3px; font-size: 12.5px; }
+.gettingStarted__connection .button { min-height: 32px; font-size: 12px; }
+.gettingStarted__footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 15px; padding-top: 10px; border-top: 1px solid var(--line); }
+.gettingStarted__footer > span { max-width: 65ch; font-size: 11.5px; color: var(--muted); }
+.gettingStarted__footer .button { min-height: 32px; font-size: 12px; }
+.featureHint { display: flex; align-items: center; gap: 8px; padding: 7px 11px; background: var(--accent-soft); color: var(--ink); border-radius: 6px; }
+.featureHint > svg { flex: none; color: var(--accent); }
+.featureHint p { flex: 1; min-width: 0; max-width: 70ch; margin: 0; font-size: 12px; }
+.featureHint .button { flex: none; min-height: 29px; padding: 3px 6px; font-size: 11.5px; }
+.featureHint kbd { color: inherit; font-size: 11px; }
+.main > .featureHint, .main > .guideError { margin: 12px var(--edge) 0; }
+.player .featureHint { flex: none; margin: 3px 9px 7px; }
+.tray .featureHint { flex-basis: 100%; order: 10; }
+.main--selectionHint { padding-bottom: 180px; }
+.guideError { display: flex; gap: 10px; align-items: center; padding: 12px; color: var(--danger); background: var(--danger-soft); border-radius: 8px; }
+.guideError > span { flex: 1; }
+@media (max-width: 1050px) {
+  .gettingStarted__steps { flex-direction: column; gap: 14px; }
+  .guideStep__body { flex: 1; }
+}
+@media (max-width: 600px) {
+  .welcome__body { padding-inline: 16px; }
+  .welcome h3 { font-size: 21px; }
+  .welcome__path { gap: 6px 12px; }
+  .gettingStarted { padding-inline: 13px; }
+  .gettingStarted__connection { flex-wrap: wrap; }
+  .gettingStarted__connection > div { min-width: 150px; }
+  .featureHint { flex-wrap: wrap; }
+}

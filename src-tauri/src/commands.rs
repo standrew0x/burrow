@@ -450,7 +450,12 @@ fn finish_video_snapshot(
 
 impl AppState {
     pub fn new(library: Library) -> Result<Self> {
+        let existing_library = library.db_path().exists();
         let conn = crate::db::open(&library.db_path())?;
+        // Preferences must never prevent the library from opening.
+        if let Err(error) = crate::onboarding::initialize(&conn, existing_library) {
+            eprintln!("could not initialize getting-started preferences: {error}");
+        }
         Ok(Self {
             library,
             conn: Mutex::new(conn),
@@ -459,18 +464,51 @@ impl AppState {
 }
 
 #[tauri::command]
-pub fn import_paths(
+pub fn onboarding_status(state: tauri::State<'_, AppState>) -> Result<crate::onboarding::Status> {
+    let conn = state.conn.lock().map_err(|_| Error::Poisoned)?;
+    crate::onboarding::status(&conn)
+}
+
+#[tauri::command]
+pub fn update_onboarding(
+    state: tauri::State<'_, AppState>,
+    action: crate::onboarding::Action,
+) -> Result<crate::onboarding::Status> {
+    let conn = state.conn.lock().map_err(|_| Error::Poisoned)?;
+    crate::onboarding::update(&conn, action)
+}
+
+#[tauri::command]
+pub async fn add_onboarding_examples(state: tauri::State<'_, AppState>) -> Result<ImportReport> {
+    let root = state.library.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let library = Library::open(root)?;
+        let mut conn = crate::db::open(&library.db_path())?;
+        crate::onboarding::add_examples(&library, &mut conn)
+    })
+    .await
+    .map_err(|_| Error::Media("The example import stopped. Try again.".into()))?
+}
+
+#[tauri::command]
+pub async fn import_paths(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     paths: Vec<String>,
 ) -> Result<ImportReport> {
-    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let mut conn = state.conn.lock().map_err(|_| Error::Poisoned)?;
-    let report = ingest::import_paths(&state.library, &mut conn, &paths)?;
-    for asset in &report.imported {
-        allow_original_file(&app, asset)?;
-    }
-    Ok(report)
+    let root = state.library.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let library = Library::open(root)?;
+        let mut conn = crate::db::open(&library.db_path())?;
+        let paths = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
+        let report = ingest::import_paths(&library, &mut conn, &paths)?;
+        for asset in &report.imported {
+            allow_original_file(&app, asset)?;
+        }
+        Ok(report)
+    })
+    .await
+    .map_err(|_| Error::Media("File import stopped. Try adding the files again.".into()))?
 }
 
 pub(crate) fn allow_original_file(app: &tauri::AppHandle, asset: &AssetRow) -> Result<()> {
@@ -612,6 +650,12 @@ pub fn rename_board(
 ) -> Result<crate::boards::Board> {
     let conn = state.conn.lock().map_err(|_| Error::Poisoned)?;
     crate::boards::rename_board(&conn, id, &name)
+}
+
+#[tauri::command]
+pub fn reorder_boards(state: tauri::State<'_, AppState>, ids: Vec<i64>) -> Result<()> {
+    let mut conn = state.conn.lock().map_err(|_| Error::Poisoned)?;
+    crate::boards::reorder_boards(&mut conn, &ids)
 }
 
 #[tauri::command]
@@ -1097,8 +1141,12 @@ fn describe_post(item: &crate::xsync::BookmarkMedia) -> String {
 /// X post links read the public embed endpoint; everything else is resolved
 /// from its OpenGraph tags. Neither needs the X session, so this works before
 /// the account is connected -- see [`crate::link`].
+///
+/// A Behance project link stands for everything in the project, so it becomes
+/// one reference per image or video -- see [`crate::behance`].
 #[tauri::command]
 pub async fn add_links(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     urls: Vec<String>,
 ) -> Result<ImportReport> {
@@ -1109,6 +1157,22 @@ pub async fn add_links(
         for url in urls {
             let url = url.trim().to_string();
             if url.is_empty() {
+                continue;
+            }
+            let project = reqwest::Url::parse(&url)
+                .ok()
+                .filter(|link| crate::behance::project_id(link).is_some());
+            if let Some(project) = project {
+                match read_behance_project(&app, &project) {
+                    Ok((mut found, mut skipped)) => {
+                        links.append(&mut found);
+                        failed.append(&mut skipped);
+                    }
+                    Err(e) => failed.push(crate::ingest::FailedImport {
+                        path: url,
+                        reason: e.to_string(),
+                    }),
+                }
                 continue;
             }
             match crate::link::resolve(&url) {
@@ -1135,12 +1199,23 @@ pub async fn add_links(
         let library = Library::open(library_root)?;
         let mut conn = crate::db::open(&library.db_path())?;
         let mut report = ingest::import_links(&library, &mut conn, links)?;
+        crate::behance::save_originals(&library, &mut conn, &mut report, crate::link::download_to)?;
         failed.append(&mut report.failed);
         report.failed = failed;
         Ok(report)
     })
     .await
     .map_err(|e| Error::Link(format!("link import panicked: {e}")))?
+}
+
+type BehanceMedia = (
+    Vec<crate::ingest::PendingLink>,
+    Vec<crate::ingest::FailedImport>,
+);
+
+#[cfg(desktop)]
+fn read_behance_project(app: &tauri::AppHandle, project: &reqwest::Url) -> Result<BehanceMedia> {
+    crate::behance::pending_links(crate::behance::window::read_project(app, project)?)
 }
 
 /// Downloads the media behind linked references.

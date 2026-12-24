@@ -1,3 +1,4 @@
+pub mod behance;
 pub mod boards;
 pub mod color;
 pub mod commands;
@@ -8,6 +9,7 @@ pub mod ingest;
 pub mod instagram;
 pub mod link;
 pub mod media_extractor;
+pub mod onboarding;
 pub mod openboard;
 pub mod snapshots;
 pub mod store;
@@ -24,6 +26,11 @@ use store::Library;
 pub fn run() {
     tauri::Builder::default()
         .register_asynchronous_uri_scheme_protocol("burrowstream", |context, request, responder| {
+            // The Behance window shows a web page, which has no business
+            // reading the library's videos.
+            if context.webview_label() != "main" {
+                return responder.respond(crate::x_stream::refused());
+            }
             let app = context.app_handle().clone();
             std::thread::spawn(move || responder.respond(crate::x_stream::handle(app, request)));
         })
@@ -100,6 +107,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::onboarding_status,
+            commands::update_onboarding,
+            commands::add_onboarding_examples,
             commands::openboard_status,
             commands::openboard_pair,
             commands::openboard_boards,
@@ -123,6 +133,7 @@ pub fn run() {
             commands::list_boards,
             commands::create_board,
             commands::rename_board,
+            commands::reorder_boards,
             commands::delete_board,
             commands::add_to_board,
             commands::remove_from_board,

@@ -13,7 +13,13 @@ import type {
   ClipResult,
   XVideoQuality,
   XStatus,
+  OnboardingStatus,
+  OnboardingAction,
 } from "./types";
+
+export const onboardingStatus = () => invoke<OnboardingStatus>("onboarding_status");
+export const updateOnboarding = (action: OnboardingAction) => invoke<OnboardingStatus>("update_onboarding", { action });
+export const addOnboardingExamples = () => invoke<ImportReport>("add_onboarding_examples");
 
 export const listAssets = (limit?: number, offset?: number) =>
   invoke<Asset[]>("list_assets", { limit, offset });
@@ -43,7 +49,7 @@ export const xDownloadsFolder = () => invoke<string>("x_downloads_folder");
  * its configured scope -- otherwise the request is refused and the tile renders
  * as a broken image with nothing in the console to explain it.
  */
-export const thumbUrl = (asset: Asset) => convertFileSrc(asset.thumbPath);
+export const thumbUrl = (asset: Pick<Asset, "thumbPath">) => convertFileSrc(asset.thumbPath);
 
 /** Playable URL for a stored video original. Same scope caveat as thumbUrl. */
 export const blobUrl = (asset: Asset) => convertFileSrc(asset.blobPath);
@@ -98,6 +104,9 @@ export const createBoard = (name: string) => invoke<Board>("create_board", { nam
 
 export const renameBoard = (id: number, name: string) =>
   invoke<Board>("rename_board", { id, name });
+
+/** Takes every board id, in the order the boards should be listed. */
+export const reorderBoards = (ids: number[]) => invoke<void>("reorder_boards", { ids });
 
 /** Deletes the board only — never the references on it. */
 export const deleteBoard = (id: number) => invoke<void>("delete_board", { id });

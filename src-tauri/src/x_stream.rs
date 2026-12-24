@@ -361,6 +361,11 @@ fn range_bounds(value: &str, max_chunk: u64) -> Option<(u64, u64)> {
     (end >= start).then_some((start, end))
 }
 
+/// The answer for a window other than Burrow's own.
+pub(crate) fn refused() -> tauri::http::Response<Vec<u8>> {
+    text_response(tauri::http::StatusCode::FORBIDDEN, "not available here")
+}
+
 fn text_response(status: tauri::http::StatusCode, message: &str) -> tauri::http::Response<Vec<u8>> {
     tauri::http::Response::builder()
         .status(status)

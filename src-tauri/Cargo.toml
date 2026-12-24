@@ -1,6 +1,6 @@
 [package]
 name = "burrow"
-version = "0.10.1"
+version = "0.14.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"

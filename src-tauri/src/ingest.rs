@@ -150,6 +150,10 @@ pub struct ImportReport {
     /// Files skipped because their digest was already in the library, including
     /// duplicates within this same batch.
     pub duplicates: usize,
+    /// Existing references matched by this import. They can be filed without
+    /// copying their media or changing their existing board membership.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reused_asset_ids: Vec<i64>,
     /// Skipped because they had been deleted from the library before.
     pub dismissed: usize,
     pub failed: Vec<FailedImport>,
@@ -331,13 +335,18 @@ fn import_paths_impl(
     let mut seen: HashSet<String> = HashSet::new();
     let mut fresh: Vec<(PathBuf, String)> = Vec::with_capacity(candidates.len());
     {
-        let mut exists = conn.prepare("SELECT 1 FROM assets WHERE hash = ?1")?;
+        let mut existing_id = conn.prepare("SELECT id FROM assets WHERE hash = ?1")?;
         for (path, hash) in candidates.drain(..) {
             // `seen` catches the same bytes appearing twice in one drop, which
             // the DB check alone would miss since neither is committed yet.
-            let already = !seen.insert(hash.clone()) || exists.exists(rusqlite::params![&hash])?;
-            if already {
+            if !seen.insert(hash.clone()) {
                 report.duplicates += 1;
+            } else if let Some(id) = existing_id
+                .query_row([&hash], |row| row.get(0))
+                .optional()?
+            {
+                report.duplicates += 1;
+                report.reused_asset_ids.push(id);
             } else {
                 fresh.push((path, hash));
             }
@@ -648,9 +657,10 @@ pub fn import_links(
     let mut ready: Vec<Ready> = Vec::with_capacity(links.len());
     let mut seen: HashSet<String> = HashSet::new();
     {
-        let mut exists = conn.prepare(
-            "SELECT 1 FROM assets WHERE remote_url = ?1
-             OR (?2 IS NOT NULL AND source_url = ?2 AND clip_source_asset_id IS NULL)",
+        let mut existing_id = conn.prepare(
+            "SELECT id FROM assets WHERE remote_url = ?1
+             OR (?2 IS NOT NULL AND source_url = ?2 AND clip_source_asset_id IS NULL)
+             ORDER BY clip_source_asset_id IS NOT NULL, id LIMIT 1",
         )?;
         // Current rows are keyed by the media URL. Older X-synced rows,
         // created before `remote_url` was introduced, only have their post
@@ -681,9 +691,13 @@ pub fn import_links(
                 continue;
             }
             // Same URL twice in one batch, or already in the library.
-            let already = !seen.insert(identity.to_string())
-                || exists.exists(rusqlite::params![&link.media_url, &instagram_page])?;
-            if already {
+            let repeated = !seen.insert(identity.to_string());
+            let matched: Option<i64> = existing_id
+                .query_row(rusqlite::params![&link.media_url, &instagram_page], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if repeated || matched.is_some() {
                 if let Some(page) = instagram_page {
                     conn.execute(
                         "UPDATE assets SET remote_url = ?1
@@ -712,6 +726,9 @@ pub fn import_links(
                     )?;
                 }
                 report.duplicates += 1;
+                if !repeated {
+                    report.reused_asset_ids.extend(matched);
+                }
                 continue;
             }
 
@@ -841,6 +858,9 @@ pub struct DownloadReport {
     /// row is gone and its board memberships moved to the asset that has the
     /// bytes; nothing was lost.
     pub deduplicated: usize,
+    /// For each of those, the link that is gone and the asset it became.
+    #[serde(skip)]
+    pub merged: Vec<(i64, i64)>,
     pub bytes_written: i64,
     pub failed: Vec<FailedImport>,
 }
@@ -893,7 +913,10 @@ pub fn download_assets(
                 report.bytes_written += bytes;
                 report.downloaded.push(*row);
             }
-            Ok(Materialized::AlreadyHeld) => report.deduplicated += 1,
+            Ok(Materialized::AlreadyHeld(keeper)) => {
+                report.deduplicated += 1;
+                report.merged.push((id, keeper));
+            }
             Err(e) => report.failed.push(FailedImport {
                 path: remote_url.clone(),
                 reason: e.to_string(),
@@ -905,7 +928,8 @@ pub fn download_assets(
 
 enum Materialized {
     Downloaded(Box<AssetRow>, i64),
-    AlreadyHeld,
+    /// The asset that already holds these bytes.
+    AlreadyHeld(i64),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -943,18 +967,25 @@ fn materialize(
         .optional()?;
 
     if let Some(keeper) = existing {
-        // Hand the link's board memberships to the copy that has the bytes, so
-        // deduplicating never silently empties a board.
+        // Hand the link's board memberships and its address to the copy that
+        // has the bytes, so deduplicating never silently empties a board or
+        // forgets where something came from.
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT OR IGNORE INTO board_items (board_id, asset_id, added_at)
              SELECT board_id, ?1, added_at FROM board_items WHERE asset_id = ?2",
             rusqlite::params![keeper, id],
         )?;
+        tx.execute(
+            "UPDATE assets
+                SET source_url = (SELECT source_url FROM assets WHERE id = ?2)
+              WHERE id = ?1 AND source_url IS NULL",
+            rusqlite::params![keeper, id],
+        )?;
         tx.execute("DELETE FROM assets WHERE id = ?1", [id])?;
         tx.commit()?;
         let _ = std::fs::remove_file(lib.thumb_path(hash));
-        return Ok(Materialized::AlreadyHeld);
+        return Ok(Materialized::AlreadyHeld(keeper));
     }
 
     // Now that the bytes are known-wanted, read what they actually are. The
@@ -1453,7 +1484,7 @@ pub fn search_assets(
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    if crate::color::parse_hex(query).is_some() {
+    if query.starts_with('#') && crate::color::parse_hex(query).is_some() {
         return Ok(search_by_color(lib, conn, query, tolerance, limit)?
             .into_iter()
             .map(|matched| matched.asset)
@@ -1892,6 +1923,7 @@ mod tests {
         let id = first.imported[0].id;
         let repeat = import_links(&fx.lib, &mut fx.conn, vec![make_link(2)]).unwrap();
         assert_eq!(repeat.duplicates, 1);
+        assert_eq!(repeat.reused_asset_ids, [id]);
         assert!(repeat.imported.is_empty());
         assert_eq!(
             asset_by_id(&fx.lib, &fx.conn, id)
@@ -2150,6 +2182,79 @@ mod tests {
     }
 
     #[test]
+    fn a_behance_project_saves_full_size_images_and_leaves_videos_linked() {
+        let mut fx = Fixture::new("behance-originals");
+        let held = fx.dir.join("held.png");
+        std::fs::write(&held, png_bytes(320, 200, [9, 9, 90, 255])).unwrap();
+        let held = import_paths(&fx.lib, &mut fx.conn, &[held]).unwrap();
+        let held_id = held.imported[0].id;
+
+        let cdn = "https://mir-s3-cdn-cf.behance.net/project_modules/source";
+        let project = || {
+            let item = |module: u32, media: String, kind| PendingLink {
+                page_url: format!("https://www.behance.net/gallery/123#{module}"),
+                ..pending(&media, kind, [1, 2, 3, 255])
+            };
+            vec![
+                item(1, format!("{cdn}/new.png"), MediaKind::Image),
+                item(2, format!("{cdn}/held.png"), MediaKind::Image),
+                item(3, format!("{cdn}/broken.png"), MediaKind::Image),
+                PendingLink {
+                    page_url: "https://vimeo.com/123".into(),
+                    ..pending("https://vod.vimeocdn.com/a.mp4", MediaKind::Video, [1; 4])
+                },
+            ]
+        };
+        let serve = |working: bool| {
+            move |url: &str, dest: &Path| {
+                let bytes = match url.rsplit('/').next().unwrap() {
+                    "new.png" => png_bytes(640, 400, [200, 60, 20, 255]),
+                    "held.png" => png_bytes(320, 200, [9, 9, 90, 255]),
+                    "broken.png" if working => png_bytes(500, 500, [0, 90, 0, 255]),
+                    "broken.png" => return Err(Error::Link("HTTP 500".into())),
+                    other => panic!("{other} should not be downloaded"),
+                };
+                std::fs::write(dest, &bytes).map_err(|e| Error::io(dest, e))?;
+                Ok(bytes.len() as u64)
+            }
+        };
+
+        let mut report = import_links(&fx.lib, &mut fx.conn, project()).unwrap();
+        crate::behance::save_originals(&fx.lib, &mut fx.conn, &mut report, serve(false)).unwrap();
+
+        let seen: Vec<_> = report.imported.iter().map(|a| (a.state, a.width)).collect();
+        assert_eq!(
+            seen,
+            [
+                (AssetState::Local, 640),
+                (AssetState::Linked, 64),
+                (AssetState::Linked, 64),
+            ]
+        );
+        assert_eq!(report.duplicates, 1);
+        assert_eq!(report.reused_asset_ids, [held_id]);
+        assert_eq!(report.failed.len(), 1);
+        // Every id handed back still exists, so all of it can go on a board.
+        let mut ids: Vec<i64> = report.imported.iter().map(|a| a.id).collect();
+        ids.extend(&report.reused_asset_ids);
+        let board = crate::boards::create_board(&fx.conn, "Drone").unwrap();
+        assert_eq!(
+            crate::boards::add_to_board(&mut fx.conn, board.id, &ids).unwrap(),
+            4
+        );
+
+        // Pasting the link again finishes what failed and copies nothing.
+        let broken = report.imported[1].id;
+        let mut again = import_links(&fx.lib, &mut fx.conn, project()).unwrap();
+        crate::behance::save_originals(&fx.lib, &mut fx.conn, &mut again, serve(true)).unwrap();
+        assert!(again.imported.is_empty(), "{:?}", again.imported);
+        assert!(again.failed.is_empty(), "{:?}", again.failed);
+        assert!(again.reused_asset_ids.contains(&held_id));
+        let broken = asset_by_id(&fx.lib, &fx.conn, broken).unwrap().unwrap();
+        assert_eq!((broken.state, broken.width), (AssetState::Local, 500));
+    }
+
+    #[test]
     fn downloading_bytes_the_library_already_holds_dedupes_and_keeps_the_board() {
         let fx0 = Fixture::new("dedupe-src");
         let Some(source) = write_video(&fx0.dir.clone(), "src.mp4", 3) else {
@@ -2219,6 +2324,18 @@ mod tests {
             vec![local_id],
             "board membership was not transferred"
         );
+
+        // It also takes over the address, which is what gets shared.
+        let source: Option<String> = fx
+            .conn
+            .query_row(
+                "SELECT source_url FROM assets WHERE id = ?1",
+                [local_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(source, linked.imported[0].source_url);
+        assert!(source.is_some());
     }
 
     #[test]
@@ -2508,6 +2625,12 @@ mod tests {
         let second = import_paths(&fx.lib, &mut fx.conn, &[path]).expect("second");
         assert_eq!(second.imported.len(), 0);
         assert_eq!(second.duplicates, 1);
+        assert_eq!(second.reused_asset_ids, [first.imported[0].id]);
+        let board = crate::boards::create_board(&fx.conn, "Already saved").unwrap();
+        assert_eq!(
+            crate::boards::add_to_board(&mut fx.conn, board.id, &second.reused_asset_ids).unwrap(),
+            1
+        );
 
         let count: i64 = fx
             .conn
@@ -2918,7 +3041,7 @@ mod tests {
             .find(|asset| asset.original_name.as_deref() == Some("Campaign-Hero.png"))
             .expect("campaign asset")
             .id;
-        set_note(&fx.conn, campaign_id, "A quiet launch reference").expect("note");
+        set_note(&fx.conn, campaign_id, "A quiet launch reference, ABC cut").expect("note");
         fx.conn
             .execute(
                 "UPDATE assets SET source_url = ?1 WHERE id = ?2",
@@ -2926,7 +3049,7 @@ mod tests {
             )
             .expect("source");
 
-        for query in ["campaign-hero", "quiet launch", "designer"] {
+        for query in ["campaign-hero", "quiet launch", "designer", "abc"] {
             let hits = search_assets(&fx.lib, &fx.conn, query, 0.05, 10).expect("search");
             assert_eq!(hits.len(), 1, "query {query:?} returned {hits:?}");
             assert_eq!(hits[0].id, campaign_id);

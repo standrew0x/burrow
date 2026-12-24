@@ -58,6 +58,21 @@ pub fn rename_board(conn: &Connection, id: i64, name: &str) -> Result<Board> {
     board_by_id(conn, id)
 }
 
+/// Lists boards in this order from now on. Any board left out, such as one
+/// created meanwhile, goes to the end.
+pub fn reorder_boards(conn: &mut Connection, ids: &[i64]) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute("UPDATE boards SET position = NULL", [])?;
+    {
+        let mut stmt = tx.prepare("UPDATE boards SET position = ?1 WHERE id = ?2")?;
+        for (position, id) in ids.iter().enumerate() {
+            stmt.execute(rusqlite::params![position as i64, id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Deletes the board and its membership rows. Assets are untouched -- the
 /// cascade runs board -> board_items, never board_items -> assets.
 pub fn delete_board(conn: &Connection, id: i64) -> Result<()> {
@@ -88,7 +103,8 @@ fn row_to_board(lib: &Library, r: &rusqlite::Row<'_>) -> rusqlite::Result<Board>
 }
 
 pub fn list_boards(lib: &Library, conn: &Connection) -> Result<Vec<Board>> {
-    let sql = format!("{BOARD_SELECT} ORDER BY b.name COLLATE NOCASE");
+    let sql =
+        format!("{BOARD_SELECT} ORDER BY b.position IS NULL, b.position, b.name COLLATE NOCASE");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
         .query_map([], |r| row_to_board(lib, r))?
@@ -295,6 +311,26 @@ mod tests {
 
         assert_eq!(first.id, second.id, "should not create a second board");
         assert_eq!(list_boards(&fx.lib, &fx.conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn boards_keep_the_order_they_are_put_in() {
+        let mut fx = Fixture::new("reorder");
+        let names = |fx: &Fixture| -> Vec<String> {
+            let boards = list_boards(&fx.lib, &fx.conn).unwrap();
+            boards.into_iter().map(|board| board.name).collect()
+        };
+        let [b, a, c] = ["Beta", "alpha", "Gamma"].map(|n| create_board(&fx.conn, n).unwrap().id);
+        assert_eq!(names(&fx), ["alpha", "Beta", "Gamma"]);
+
+        reorder_boards(&mut fx.conn, &[c, a, b]).unwrap();
+        assert_eq!(names(&fx), ["Gamma", "alpha", "Beta"]);
+
+        // A new board goes last, and renaming or deleting one moves nothing.
+        create_board(&fx.conn, "Aardvark").unwrap();
+        rename_board(&fx.conn, c, "Zeta").unwrap();
+        delete_board(&fx.conn, a).unwrap();
+        assert_eq!(names(&fx), ["Zeta", "Beta", "Aardvark"]);
     }
 
     #[test]

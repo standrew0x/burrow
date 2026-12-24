@@ -3,6 +3,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::io::Read;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use reqwest::Url;
@@ -83,19 +84,78 @@ fn query_spec(chunk: &str, operation: &str) -> Option<QuerySpec> {
     spec
 }
 
-/// Follow static imports and route loaders near the requested operation.
-/// Hashed filenames carry no semantic names, so scanning filenames alone no
-/// longer works. Avoid traversing every unrelated lazy route in the app.
-fn module_refs(base: &Url, chunk: &str, operations: &[&str]) -> Vec<Url> {
+fn bookmark_route(path: &str, operation: &str) -> bool {
+    match operation {
+        "Bookmarks" => matches!(
+            path,
+            "/i/bookmarks" | "/i/history/" | "/i/history/bookmarks"
+        ),
+        "BookmarkFoldersSlice" => matches!(path, "/i/history" | "/i/bookmarks"),
+        "BookmarkFolderTimeline" => {
+            matches!(
+                path,
+                "/i/history/bookmarks/$folderId" | "/i/bookmarks/$folderId"
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Limit the search for inline imports to the route declaration. The next
+/// route often has unrelated loaders only a few characters away.
+fn bookmark_route_regions(chunk: &str, operations: &[&str]) -> Vec<Range<usize>> {
+    let route_re = regex::Regex::new(r#"\(\s*["'`](/[^\s"'`]*)["'`]\s*\)\s*\(\s*\{"#).unwrap();
+    let mut routes = route_re.captures_iter(chunk).peekable();
+    let mut regions = Vec::new();
+    while let Some(route) = routes.next() {
+        if operations.iter().any(|op| bookmark_route(&route[1], op)) {
+            let start = route.get(0).unwrap().end();
+            let end = routes
+                .peek()
+                .map_or(chunk.len(), |next| next.get(0).unwrap().start())
+                .min(start + 4_096);
+            regions.push(start..end);
+        }
+    }
+    regions
+}
+
+#[derive(Default)]
+struct ModuleRefs {
+    static_imports: Vec<Url>,
+    bookmark_loaders: Vec<Url>,
+    contextual_imports: Vec<Url>,
+}
+
+fn module_refs(base: &Url, chunk: &str, operations: &[&str]) -> ModuleRefs {
     let static_re =
         regex::Regex::new(r#"(?:\bfrom\s*|\bimport\s*)["'`]([^"'`]+\.js)["'`]"#).unwrap();
     let dynamic_re = regex::Regex::new(r#"\bimport\s*\(\s*["'`]([^"'`]+\.js)["'`]"#).unwrap();
-    let mut refs: Vec<&str> = static_re
-        .captures_iter(chunk)
-        .map(|c| c.get(1).unwrap().as_str())
-        .collect();
+    let resolve = |reference: &str| base.join(reference).ok().filter(allowed_module);
+    let mut refs = ModuleRefs {
+        static_imports: static_re
+            .captures_iter(chunk)
+            .filter_map(|cap| resolve(&cap[1]))
+            .collect(),
+        ..Default::default()
+    };
+    let bookmark_regions = if operations.iter().any(|op| op.starts_with("Bookmark")) {
+        bookmark_route_regions(chunk, operations)
+    } else {
+        Vec::new()
+    };
     for cap in dynamic_re.captures_iter(chunk) {
         let m = cap.get(0).unwrap();
+        if bookmark_regions
+            .iter()
+            .any(|region| region.contains(&m.start()) && m.end() <= region.end)
+        {
+            refs.bookmark_loaders.extend(resolve(&cap[1]));
+            continue;
+        }
+
+        // Keep the nearby-text fallback for loaders declared outside the route
+        // and for operations that live elsewhere in the app.
         let mut start = m.start().saturating_sub(350);
         let mut end = (m.end() + 650).min(chunk.len());
         while !chunk.is_char_boundary(start) {
@@ -113,15 +173,10 @@ fn module_refs(base: &Url, chunk: &str, operations: &[&str]) -> Vec<Url> {
             }
         });
         if relevant {
-            refs.push(cap.get(1).unwrap().as_str());
+            refs.contextual_imports.extend(resolve(&cap[1]));
         }
     }
-    let mut seen = HashSet::new();
-    refs.into_iter()
-        .filter_map(|r| base.join(r).ok())
-        .filter(allowed_module)
-        .filter(|u| seen.insert(u.to_string()))
-        .collect()
+    refs
 }
 
 pub(super) fn discover(entry: Url, operations: &[&str]) -> Result<Vec<QuerySpec>, XError> {
@@ -131,28 +186,10 @@ pub(super) fn discover(entry: Url, operations: &[&str]) -> Result<Vec<QuerySpec>
         .timeout(Duration::from_secs(12))
         .build()
         .map_err(|e| XError::Http(e.to_string()))?;
-    let deadline = Instant::now() + DISCOVERY_TIME;
-    let mut queue = VecDeque::from([entry]);
-    let mut visited = HashSet::new();
-    let mut found = vec![None; operations.len()];
-    let mut total = 0;
-    while let Some(url) = queue.pop_front() {
-        if visited.len() >= MAX_MODULES || total >= MAX_TOTAL_BYTES || Instant::now() >= deadline {
-            break;
-        }
-        if !allowed_module(&url) || !visited.insert(url.to_string()) {
-            continue;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let Ok(mut response) = http
-            .get(url.clone())
-            .timeout(remaining.min(Duration::from_secs(12)))
-            .send()
-        else {
-            continue;
-        };
+    discover_modules(entry, operations, |url, timeout| {
+        let mut response = http.get(url.clone()).timeout(timeout).send().ok()?;
         if !response.status().is_success() {
-            continue;
+            return None;
         }
         let mut body = Vec::new();
         if response
@@ -162,8 +199,37 @@ pub(super) fn discover(entry: Url, operations: &[&str]) -> Result<Vec<QuerySpec>
             .is_err()
             || body.len() as u64 > MAX_MODULE_BYTES
         {
+            return None;
+        }
+        Some(body)
+    })
+}
+
+fn discover_modules(
+    entry: Url,
+    operations: &[&str],
+    mut fetch: impl FnMut(&Url, Duration) -> Option<Vec<u8>>,
+) -> Result<Vec<QuerySpec>, XError> {
+    let deadline = Instant::now() + DISCOVERY_TIME;
+    let mut preferred = VecDeque::new();
+    let mut pending = VecDeque::from([entry]);
+    let mut visited = HashSet::new();
+    let mut found = vec![None; operations.len()];
+    let mut total = 0;
+    while let Some((url, is_bookmark_loader)) = preferred
+        .pop_front()
+        .or_else(|| pending.pop_front().map(|url| (url, false)))
+    {
+        if visited.len() >= MAX_MODULES || total >= MAX_TOTAL_BYTES || Instant::now() >= deadline {
+            break;
+        }
+        if !allowed_module(&url) || !visited.insert(url.clone()) {
             continue;
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Some(body) = fetch(&url, remaining.min(Duration::from_secs(12))) else {
+            continue;
+        };
         total += body.len();
         if total > MAX_TOTAL_BYTES {
             break;
@@ -184,11 +250,24 @@ pub(super) fn discover(entry: Url, operations: &[&str]) -> Result<Vec<QuerySpec>
             .enumerate()
             .filter_map(|(i, op)| found[i].is_none().then_some(*op))
             .collect();
-        queue.extend(
-            module_refs(&url, &chunk, &missing)
-                .into_iter()
-                .filter(|u| !visited.contains(u.as_str())),
-        );
+        let refs = module_refs(&url, &chunk, &missing);
+        if is_bookmark_loader {
+            // X splits some route loaders into tiny entry modules that import
+            // the actual query. Follow those imports before general app code.
+            for dependency in refs.static_imports.into_iter().rev() {
+                preferred.push_front((dependency, false));
+            }
+        } else {
+            pending.extend(refs.static_imports);
+        }
+        if missing.iter().any(|op| op.starts_with("Bookmark")) {
+            preferred.extend(refs.contextual_imports.into_iter().map(|url| (url, false)));
+        } else {
+            pending.extend(refs.contextual_imports);
+        }
+        for loader in refs.bookmark_loaders.into_iter().rev() {
+            preferred.push_front((loader, true));
+        }
     }
     let missing: Vec<&str> = operations
         .iter()
@@ -210,10 +289,45 @@ mod tests {
         let entry = entry_module(r#"<script type="module">import "https://abs.twimg.com/x-web/x-web/entry-client-build.js"</script>"#).unwrap();
         let script = r#"import{x}from"./assets/core.js";import(`./assets/bookmarks.js`);route(`/i/history/`);import(`https://evil.test/steal.js`);import 'https://abs.twimg.com.evil.test/x-web/x-web/x.js';import 'https://abs.twimg.com/x-web/xchat/x.js';import 'http://abs.twimg.com/x-web/x-web/x.js';import 'https://abs.twimg.com/x-web/x-web/x.js?token=secret';"#;
         let refs = module_refs(&entry, script, &["Bookmarks"]);
-        assert_eq!(refs.len(), 2);
-        assert_eq!(refs[0].path(), "/x-web/x-web/assets/core.js");
-        assert_eq!(refs[1].path(), "/x-web/x-web/assets/bookmarks.js");
+        assert_eq!(refs.static_imports.len(), 1);
+        assert_eq!(refs.static_imports[0].path(), "/x-web/x-web/assets/core.js");
+        assert_eq!(refs.contextual_imports.len(), 1);
+        assert_eq!(
+            refs.contextual_imports[0].path(),
+            "/x-web/x-web/assets/bookmarks.js"
+        );
+        assert!(refs.bookmark_loaders.is_empty());
         assert!(entry_module("https://evil.test/entry-client-build.js").is_none());
+    }
+
+    #[test]
+    fn bookmark_route_checks_loader_dependencies_before_common_modules() {
+        let entry = Url::parse("https://abs.twimg.com/x-web/x-web/entry-client-a.js").unwrap();
+        let mut routes = concat!(
+            "var history=route(`/i/history/`)({loader:()=>import(`./B3.js`)}),",
+            "likes=route(`/i/history/likes`)({loader:()=>import(`./C4.js`)});",
+        )
+        .to_owned();
+        for i in 0..MAX_MODULES {
+            routes.push_str(&format!("import \"./common-{i}.js\";"));
+        }
+        let mut visits = Vec::new();
+        let specs = discover_modules(entry, &["Bookmarks"], |url, _| {
+            let name = url.path().rsplit('/').next().unwrap();
+            visits.push(name.to_owned());
+            let script = match name {
+                "entry-client-a.js" => "import './assets/A2.js';",
+                "A2.js" => &routes,
+                "B3.js" => "import{x}from'./D5.js';",
+                "D5.js" => "params:{id:`bookmark_id`,metadata:{},name:`BookmarkTimeline`,providedVariables:{__relay_internal__pv__media:a}}}",
+                _ => "",
+            };
+            Some(script.as_bytes().to_vec())
+        })
+        .unwrap();
+        assert_eq!(visits, ["entry-client-a.js", "A2.js", "B3.js", "D5.js"]);
+        assert_eq!(specs[0].query_id, "bookmark_id");
+        assert_eq!(specs[0].relay_variables, ["__relay_internal__pv__media"]);
     }
 
     #[test]

@@ -3,6 +3,68 @@
 A local-first visual reference manager for Windows. Capture, organize, and
 search design references without leaving the desktop.
 
+## Capture and browse references
+
+In a board, drop files or paste a link to save directly to that board. **Add link**
+lets you choose another board or **Library only**. When some links fail, edit
+and retry them in the same dialog. Existing references can belong to multiple
+boards without creating a second library copy.
+
+Use **Filters** to combine source and media type. The sort button shows the
+active field and direction. **Search all references** expands a board search
+while keeping its query. Press the arrow keys to move between gallery items,
+**Space** or **Enter** to view, and **Ctrl + Space** to select the current item.
+Choose **Add to board** in the selection bar to search for a destination.
+Open **Reference details** for the full name, file information, colours and note.
+
+## Getting started — desktop 0.11.0
+
+New libraries open with a short, skippable welcome. The guide helps you save
+a reference, add it to a named board, and open it in the viewer. Use your own
+files or links, or choose **Try examples** for three small bundled images.
+Examples become ordinary references that you can keep or delete.
+
+X and Openboard connections are optional. Short, dismissible tips introduce
+selection, search, viewing and video tools when you use them. Progress and
+dismissals are saved locally with the library. Skip at any point, or replay
+from **Help → Getting started**. Existing libraries keep their normal startup.
+
+## Behance projects (desktop 0.13.0)
+
+Paste a Behance project link, such as `https://www.behance.net/gallery/123/Title`,
+to save everything in it. Burrow opens the project in its own window, reads the
+list of media, closes the window and saves each item as its own reference. The
+window is an ordinary browser window: if Behance asks for a sign-in, as it does
+for mature projects, sign in there and Burrow continues.
+
+Pictures are saved at full size. Vimeo and YouTube embeds are saved as links,
+the same as pasting those links yourself. Blank spacer images are left out.
+Videos uploaded directly to Behance and other embeds, such as 3D viewers, cannot
+be saved yet and are listed as failures. Pasting a project again adds only what
+is missing.
+
+## Arrange your boards
+
+Drag a board up or down in the sidebar to change its place. Right-click a board,
+or point at it and click **...**, to rename it, move it one place, or delete it.
+With the keyboard, press **Alt + Up** or **Alt + Down** on a board. Deleting a
+board keeps its references in the library.
+
+## Copy links to share
+
+Copy the original links of your references, one per line, ready to paste into a
+message:
+
+- a whole board: the board's **...** menu, then **Copy all links**. With a search
+  or filter on, it copies the links of what is shown.
+- some references: select them, then **Copy links**.
+- one reference: open it, then **Copy link** beside its source.
+
+Downloading a reference keeps its link. Files added from this computer have no
+link, and Burrow says how many were left out. References from one Behance project
+share a single link. To share files that have no link, send them to Openboard and
+share the board from there.
+
 ## Desktop 0.10.1
 
 X connection and bookmark sync support both the older Webpack client and X's newer ESM/Relay web app. Query IDs are discovered from public client modules at runtime; saved post dates, media qualities, bookmark order and folder paging are preserved. Existing saved X sessions continue to work when valid.
