@@ -50,6 +50,8 @@ pub struct Resolved {
     pub media_url: String,
     pub kind: MediaKind,
     pub title: Option<String>,
+    /// When the post was made, for sources that say so.
+    pub posted_at: Option<String>,
     /// Still image bytes, in whatever format the source served.
     pub thumbnail: Vec<u8>,
 }
@@ -243,6 +245,7 @@ pub fn resolve(url: &str) -> Result<Resolved> {
                 media_url: parsed.to_string(),
                 kind: MediaKind::Image,
                 title: file_stem_of(&parsed),
+                posted_at: None,
                 thumbnail: bytes,
             })
         }
@@ -261,6 +264,7 @@ pub fn resolve(url: &str) -> Result<Resolved> {
                 media_url: parsed.to_string(),
                 kind: MediaKind::Video,
                 title: file_stem_of(&parsed),
+                posted_at: None,
                 thumbnail: frame,
             })
         }
@@ -319,6 +323,7 @@ fn resolve_oembed(
         media_url: image_url.to_string(),
         kind: MediaKind::Image,
         title: meta.title.filter(|v| !v.trim().is_empty()),
+        posted_at: None,
         thumbnail,
     })
 }
@@ -508,6 +513,7 @@ fn resolve_page(http: &reqwest::blocking::Client, page: &reqwest::Url) -> Result
         title: meta
             .first(&["og:title", "twitter:title"])
             .map(|t| decode_entities(&t)),
+        posted_at: None,
         thumbnail,
     })
 }
@@ -546,6 +552,9 @@ fn resolve_x_post(url: &reqwest::Url, status_id: &str) -> Result<Resolved> {
         .next()
         .ok_or_else(|| Error::Link(format!("{url} has no image or video attached")))?;
 
+    let posted_at = Some(item.date.clone())
+        .filter(|date| !date.is_empty())
+        .or_else(|| crate::x_library::post_date(status_id));
     let http = client()?;
     let thumbnail = get_capped(&http, item.thumbnail_source(), MAX_IMAGE_BYTES)?;
     Ok(Resolved {
@@ -560,6 +569,7 @@ fn resolve_x_post(url: &reqwest::Url, status_id: &str) -> Result<Resolved> {
         } else {
             format!("@{} — {}", item.author, truncate(&item.text, 80))
         }),
+        posted_at,
         thumbnail,
     })
 }

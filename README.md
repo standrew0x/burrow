@@ -17,7 +17,7 @@ while keeping its query. Press the arrow keys to move between gallery items,
 Choose **Add to board** in the selection bar to search for a destination.
 Open **Reference details** for the full name, file information, colours and note.
 
-## Getting started — desktop 0.11.0
+## Getting started
 
 New libraries open with a short, skippable welcome. The guide helps you save
 a reference, add it to a named board, and open it in the viewer. Use your own
@@ -28,6 +28,7 @@ X and Openboard connections are optional. Short, dismissible tips introduce
 selection, search, viewing and video tools when you use them. Progress and
 dismissals are saved locally with the library. Skip at any point, or replay
 from **Help → Getting started**. Existing libraries keep their normal startup.
+**Help → Keyboard shortcuts** lists every shortcut.
 
 ## Behance projects (desktop 0.13.0)
 
@@ -65,17 +66,27 @@ link, and Burrow says how many were left out. References from one Behance projec
 share a single link. To share files that have no link, send them to Openboard and
 share the board from there.
 
+## Browse Burrow inside Openboard — desktop 0.16.0
+
+With Openboard 1.15.0 or newer, press **Burrow** in Openboard's side panel to search this library and drag references onto a board. Right-click a card that came from Burrow and choose **Show in Burrow** to open it here. If the apps are already connected, there is no new code: open Burrow once while Openboard is open. Browsing also works while Burrow is closed.
+
+Openboard opens this library read-only. It reads reference names, notes, sources, boards, thumbnails and the media you add to a board. It never opens the X session or changes anything here. Disconnecting in either app ends its access.
+
+Starting Burrow again now brings the open window forward instead of opening a second one on the same library.
+
 ## Desktop 0.10.1
 
 X connection and bookmark sync support both the older Webpack client and X's newer ESM/Relay web app. Query IDs are discovered from public client modules at runtime; saved post dates, media qualities, bookmark order and folder paging are preserved. Existing saved X sessions continue to work when valid.
 
+## Vimeo and Openboard — desktop 0.10.0
+
 Paste a public or accessible unlisted Vimeo video link into **Add link**. Burrow stores a preview first. Open it to stream without downloading, choose an available quality, take a video-frame snapshot, or save a virtual clip. Download saves an MP4 with its audio in the background. Private, password-protected and domain-restricted videos may require opening their source; Vimeo account/library sync is not part of this feature.
 
-To send references to Openboard on this Windows PC, update to Openboard 1.6.0, choose **Connect Burrow → Generate connection code** in its sidebar, then paste the code into **Openboard** in Burrow's sidebar. Select up to 100 references and choose **Send to Openboard**, or choose **Openboard** in the expanded viewer. Pick the destination board and send. The apps remain usable while the transfer runs.
+To send references to Openboard on this Windows PC, use Openboard 1.6.0 or newer. In Openboard, open **Tools & settings** and choose **Connect Burrow → Generate connection code**, then paste the code into **Openboard** in Burrow's sidebar. Select up to 100 references and choose **Send to Openboard**, or choose **Openboard** in the expanded viewer. Pick the destination board and send. The apps remain usable while the transfer runs.
 
 Local files are linked in place unless **Keep independent copies of local files** is selected. Independent copies survive removal of the Burrow original. Online references remain source links, and virtual clip ranges travel with them. Openboard's Vimeo player follows the range when Vimeo allows the embed; X and Instagram embeds may show the full post, with the intended range in the caption. No original files are moved or deleted. Retries do not add the same reference to the same board again.
 
-Pairing uses a revocable, append-only local connection, saved with Windows user encryption. No Openboard owner key or browser login is copied. Disconnect from either app when desired.
+Pairing uses a revocable local connection, saved with Windows user encryption. Through it Burrow can list Openboard's boards, add references, and say where this library is; it cannot read, change or delete cards. No Openboard owner key or browser login is copied. Disconnect from either app when desired.
 
 Adaptive playback uses [hls.js](https://github.com/video-dev/hls.js), distributed under Apache 2.0. Its license is included at `licenses/hls.js-LICENSE.txt` in the Windows resources.
 

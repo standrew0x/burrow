@@ -1365,7 +1365,7 @@ fn parse_created_at(created_at: &str) -> Option<String> {
 
 /// Gregorian civil date from Unix milliseconds, retaining second precision.
 /// The Relay API moved creation time out of `legacy` and into `details`.
-fn date_from_millis(millis: i64) -> Option<String> {
+pub(crate) fn date_from_millis(millis: i64) -> Option<String> {
     if !(0..=253_402_300_799_999).contains(&millis) {
         return None;
     }

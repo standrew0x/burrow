@@ -33,6 +33,10 @@ export const relinkLocalAsset = (assetId: number, path: string) =>
 export const openLocalSource = (assetId: number) =>
   invoke<void>("open_local_source", { assetId });
 
+/** Opens the folder holding this reference's file, with the file selected. */
+export const showInFolder = (assetId: number) =>
+  invoke<void>("show_in_folder", { assetId });
+
 export const searchAssets = (query: string, tolerance?: number, limit?: number) =>
   invoke<Asset[]>("search_assets", { query, tolerance, limit });
 
@@ -86,14 +90,6 @@ export const playbackUrl = (asset: Asset, qualityUrl?: string | null) => {
   }
   return asset.remoteUrl;
 };
-
-/**
- * WebView2 plays mp4 and webm; everything else is stored and openable but will
- * not render in a `<video>` element. Container is necessary but not sufficient
- * — an HEVC or AV1 mp4 still fails, which the player falls back from.
- */
-export const isPlayableInline = (asset: Asset) =>
-  asset.mime === "video/mp4" || asset.mime === "video/webm";
 
 // --- boards ---
 
@@ -237,11 +233,13 @@ export const saveXSession = (authToken: string, ct0: string) =>
 export const clearXSession = () => invoke<XStatus>("clear_x_session");
 
 export type OpenboardBoard = { id: string; title: string };
-export type OpenboardStatus = { connected: boolean; running: boolean; port: number; detail: string };
+export type OpenboardStatus = { connected: boolean; running: boolean; paired: boolean; port: number; detail: string };
 export type OpenboardReport = { boardId: string; boardTitle: string; added: number; duplicates: number };
 export const openboardStatus = () => invoke<OpenboardStatus>("openboard_status");
+export const openOpenboard = () => invoke<OpenboardStatus>("openboard_open");
 export const pairOpenboard = (code: string, port: number) => invoke<OpenboardStatus>("openboard_pair", { code, port });
 export const openboardBoards = () => invoke<OpenboardBoard[]>("openboard_boards");
 export const disconnectOpenboard = () => invoke<void>("openboard_disconnect");
+export const takeShowRequest = () => invoke<{ asset: Asset | null; problem: string | null } | null>("take_show_request");
 export const sendToOpenboard = (assetIds: number[], boardId: string, copy: boolean) =>
   invoke<OpenboardReport>("openboard_send", { assetIds, boardId, copy });

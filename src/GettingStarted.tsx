@@ -66,7 +66,7 @@ export function Onboarding(props: Props) {
       <button type="button" className="iconButton" aria-label="Dismiss getting started" title="Skip guide" onClick={props.onSkip}><Icon name="close" size={16} /></button>
     </div>
     <ol className="gettingStarted__steps">
-      <GuideStep done={steps[0]} title="Save a reference" description="Drop your files here, paste a link, or try three small examples.">
+      <GuideStep done={steps[0]} title="Save a reference" description="Drop your files here, or paste a link. Vimeo, Instagram and Behance projects work too. You can also try three small examples.">
         <button className="button" disabled={busy || importing} onClick={props.onFiles}><Icon name="plus" size={15} />Add files</button>
         <button className="button" disabled={busy || importing} onClick={props.onLink}>Paste a link</button>
         <button className="button button--quiet" disabled={busy || importing} onClick={props.onExamples}>{importing ? "Adding examples…" : "Try examples"}</button>
@@ -80,11 +80,11 @@ export function Onboarding(props: Props) {
     </ol>
     {finished && <div className="gettingStarted__connections">
       <div><h3>Bring more references along</h3><p>Optional connections. You can set these up anytime.</p></div>
-      <div className="gettingStarted__connection"><Icon name="x" size={18} /><div><strong>X bookmarks</strong><p>Linked previews stream videos. Downloaded originals work offline.</p></div><button className="button" onClick={props.onX}>Set up X</button></div>
-      <div className="gettingStarted__connection"><Icon name="external" size={18} /><div><strong>Openboard</strong><p>Connect the app on this PC to send references straight to a board.</p></div><button className="button" onClick={props.onOpenboard}>Connect Openboard</button></div>
+      <div className="gettingStarted__connection"><Icon name="x" size={18} /><div><strong>X bookmarks</strong><p>Linked previews stream videos. Downloaded originals work offline, with videos sorted into folders by month.</p></div><button className="button" onClick={props.onX}>Set up X</button></div>
+      <div className="gettingStarted__connection"><Icon name="external" size={18} /><div><strong>Openboard</strong><p>Send references to a board, or browse this library from inside Openboard. Connect once for both.</p></div><button className="button" onClick={props.onOpenboard}>Connect Openboard</button></div>
     </div>}
     {error && <p className="inlineError" role="alert">{error}</p>}
-    <div className="gettingStarted__footer"><span>{finished ? "Keep collecting. More tools appear when you need them." : "Examples are optional and stay in your library until you remove them."}</span>
+    <div className="gettingStarted__footer"><span>{finished ? "Keep collecting. Drag boards in the sidebar to reorder them, or right-click one for more." : "Examples are optional and stay in your library until you remove them."}</span>
       {finished ? <button className="button button--primary" disabled={busy} onClick={props.onFinish}>Finish guide<Icon name="check" size={15} /></button>
         : <button className="button button--quiet" onClick={props.onSkip}>I’ll explore on my own</button>}
     </div>

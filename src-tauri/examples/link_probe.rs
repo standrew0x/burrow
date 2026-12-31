@@ -41,12 +41,13 @@ fn main() {
                         .collect::<String>()
                 );
                 println!("  media  {}", r.media_url);
+                println!("  posted {:?}", r.posted_at);
                 pending.push(ingest::PendingLink {
                     page_url: r.page_url,
                     media_url: r.media_url,
                     kind: r.kind,
                     title: r.title,
-                    posted_at: None,
+                    posted_at: r.posted_at,
                     x_bookmark_sort_index: None,
                     video_variants_json: None,
                     thumbnail: r.thumbnail,

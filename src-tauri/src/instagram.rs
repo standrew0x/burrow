@@ -202,6 +202,7 @@ pub fn resolve(url: &reqwest::Url) -> Result<crate::link::Resolved> {
         media_url: media.media_url,
         kind: crate::ingest::MediaKind::Video,
         title: Some(media.title),
+        posted_at: None,
         thumbnail,
     })
 }

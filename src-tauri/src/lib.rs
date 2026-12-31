@@ -11,6 +11,7 @@ pub mod link;
 pub mod media_extractor;
 pub mod onboarding;
 pub mod openboard;
+pub mod show;
 pub mod snapshots;
 pub mod store;
 pub mod video;
@@ -22,8 +23,36 @@ pub mod xsync;
 use commands::AppState;
 use store::Library;
 
+/// Brings the window forward, and lets it know about a reference to show.
+#[cfg(windows)]
+fn show_again(app: &tauri::AppHandle, request: Option<String>) {
+    use tauri::{Emitter, Manager};
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    if request.is_some() {
+        if let Ok(mut pending) = app.state::<show::Pending>().0.lock() {
+            *pending = request;
+        }
+        let _ = app.emit_to("main", show::EVENT, ());
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let request = show::requested(std::env::args());
+    // A second start on the same library brings the open window forward.
+    #[cfg(windows)]
+    let first = match Library::default_root() {
+        Ok(root) => match show::claim(&root, request.as_deref()) {
+            Some(first) => Some(first),
+            None => return,
+        },
+        Err(_) => None,
+    };
+
     tauri::Builder::default()
         .register_asynchronous_uri_scheme_protocol("burrowstream", |context, request, responder| {
             // The Behance window shows a web page, which has no business
@@ -36,7 +65,7 @@ pub fn run() {
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
+        .setup(move |app| {
             use tauri::Manager;
 
             let root = Library::default_root().expect("no local app data directory");
@@ -51,6 +80,13 @@ pub fn run() {
                 }
             }
             app.manage(state);
+            app.manage(show::Pending(std::sync::Mutex::new(request)));
+            #[cfg(windows)]
+            if let Some(first) = first {
+                let app = app.handle().clone();
+                first.listen(move |request| show_again(&app, request));
+            }
+            crate::openboard::keep_linked(root.clone());
 
             let thumbs = root.join("thumbs");
             let blobs = root.join("blobs");
@@ -111,13 +147,16 @@ pub fn run() {
             commands::update_onboarding,
             commands::add_onboarding_examples,
             commands::openboard_status,
+            commands::openboard_open,
             commands::openboard_pair,
             commands::openboard_boards,
             commands::openboard_disconnect,
             commands::openboard_send,
+            commands::take_show_request,
             commands::import_paths,
             commands::relink_local_asset,
             commands::open_local_source,
+            commands::show_in_folder,
             commands::add_links,
             commands::download_assets,
             commands::capture_video_frame,

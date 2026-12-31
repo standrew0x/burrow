@@ -19,6 +19,23 @@ pub async fn openboard_status(
         .map_err(|_| Error::Media("Openboard connection check stopped.".into()))?
 }
 #[tauri::command]
+pub async fn openboard_open(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<crate::openboard::Status> {
+    use tauri_plugin_opener::OpenerExt;
+    let root = state.library.root().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::openboard::start(&root, |shortcut| {
+            app.opener()
+                .open_path(shortcut.to_string_lossy(), None::<&str>)
+                .is_ok()
+        })
+    })
+    .await
+    .map_err(|_| Error::Media("Opening Openboard stopped.".into()))?
+}
+#[tauri::command]
 pub async fn openboard_pair(
     state: tauri::State<'_, AppState>,
     code: String,
@@ -60,6 +77,23 @@ pub async fn openboard_send(
     .map_err(|_| {
         Error::Media("Sending to Openboard stopped. Check the board before retrying.".into())
     })?
+}
+
+/// The reference Openboard asked to show, once.
+#[tauri::command]
+pub fn take_show_request(
+    state: tauri::State<'_, AppState>,
+    pending: tauri::State<'_, crate::show::Pending>,
+) -> Result<Option<crate::show::Shown>> {
+    let request = pending.0.lock().ok().and_then(|mut key| key.take());
+    let Some(key) = request else {
+        return Ok(None);
+    };
+    let conn = state
+        .conn
+        .lock()
+        .map_err(|_| Error::Media("The library is busy. Try again.".into()))?;
+    crate::show::find(&state.library, &conn, &key).map(Some)
 }
 
 /// Default OkLab radius for colour search.
@@ -555,6 +589,28 @@ pub fn open_local_source(
     app.opener()
         .open_path(path, None::<String>)
         .map_err(|e| Error::Media(e.to_string()))
+}
+
+/// Opens the folder holding a reference's file, with the file selected.
+#[tauri::command]
+pub async fn show_in_folder(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    asset_id: i64,
+) -> Result<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let path = {
+        let conn = state.conn.lock().map_err(|_| Error::Poisoned)?;
+        crate::x_library::saved_file(&state.library, &conn, asset_id)?
+    };
+    // Explorer can take a while to answer for a sleeping external drive.
+    tauri::async_runtime::spawn_blocking(move || {
+        app.opener()
+            .reveal_item_in_dir(path)
+            .map_err(|e| Error::Media(format!("Could not open the folder: {e}")))
+    })
+    .await
+    .map_err(|_| Error::Media("Opening the folder stopped.".into()))?
 }
 
 #[tauri::command]
@@ -1181,7 +1237,7 @@ pub async fn add_links(
                     media_url: r.media_url,
                     kind: r.kind,
                     title: r.title,
-                    posted_at: None,
+                    posted_at: r.posted_at,
                     x_bookmark_sort_index: None,
                     video_variants_json: None,
                     thumbnail: r.thumbnail,

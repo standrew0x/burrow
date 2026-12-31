@@ -188,8 +188,8 @@ const IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "gif", "avif", "bmp", "tif", "tiff", "ico",
 ];
 
-/// Container extension to MIME. Only mp4 and webm play in WebView2; the rest
-/// are stored and openable but will not render in an inline `<video>`.
+/// Container extension to MIME. This does not decide what plays: the viewer
+/// tries every video and offers the default player when WebView2 can't show it.
 fn video_mime(ext: &str) -> &'static str {
     match ext {
         "mp4" | "m4v" => "video/mp4",

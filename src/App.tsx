@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent } from "react";
 import type Hls from "hls.js";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
@@ -19,7 +20,7 @@ import {
   importPaths,
   relinkLocalAsset,
   openLocalSource,
-  isPlayableInline,
+  showInFolder,
   libraryRoot,
   listAssets,
   listBoardAssets,
@@ -43,7 +44,7 @@ import {
   xDownloadsFolder,
   xStatus,
   xVideoQualities,
-  openboardStatus, openboardBoards, pairOpenboard, disconnectOpenboard, sendToOpenboard,
+  openboardStatus, openOpenboard, openboardBoards, pairOpenboard, disconnectOpenboard, sendToOpenboard, takeShowRequest,
 } from "./api";
 import type { OpenboardStatus, OpenboardBoard } from "./api";
 import type {
@@ -529,6 +530,8 @@ export default function App() {
   const [viewerFullscreen, setViewerFullscreen] = useState(false);
   const viewerFrame = useRef<HTMLDivElement | null>(null);
   const viewerVideo = useRef<HTMLVideoElement | null>(null);
+  /** Whether references were already deleted since the viewer opened. */
+  const deletedInViewer = useRef(false);
   const [capturingFrame, setCapturingFrame] = useState(false);
   const [playbackFailed, setPlaybackFailed] = useState(false);
   const [videoQualities, setVideoQualities] = useState<XVideoQuality[]>([]);
@@ -579,6 +582,7 @@ export default function App() {
   const [openboardList, setOpenboardList] = useState<OpenboardBoard[]>([]);
   const [openboardChoice, setOpenboardChoice] = useState("");
   const [openboardCode, setOpenboardCode] = useState("");
+  const [openboardNewCode, setOpenboardNewCode] = useState(false);
   const [openboardPort, setOpenboardPort] = useState(47831);
   const [openboardCopy, setOpenboardCopy] = useState(false);
   const [openboardBusy, setOpenboardBusy] = useState(false);
@@ -1365,6 +1369,28 @@ export default function App() {
     setViewing(asset);
   }, [selectFromPointer]);
 
+  // Openboard's "Show in Burrow", from the start arguments or while already open.
+  useEffect(() => {
+    if (DEMO_MODE) return;
+    const show = async () => {
+      try {
+        const request = await takeShowRequest();
+        if (!request) return;
+        setConfirmation(null);
+        setOpenboardTargets(null);
+        setShortcutsOpen(false);
+        setPlaybackFailed(false);
+        setViewing(request.asset);
+        setError(request.problem);
+      } catch (e) {
+        setError(String(e));
+      }
+    };
+    void show();
+    const listening = listen("show-reference", () => void show());
+    return () => { void listening.then((stop) => stop()); };
+  }, []);
+
   const findColour = useCallback((hex: string) => {
     setSearchQuery(hex);
     applySearch(hex);
@@ -1391,6 +1417,7 @@ export default function App() {
     if (document.fullscreenElement === viewerFrame.current) {
       await document.exitFullscreen().catch(() => {});
     }
+    deletedInViewer.current = false;
     setViewing(null);
     setPlaybackFailed(false);
   }, []);
@@ -1824,20 +1851,50 @@ export default function App() {
       action: single ? "Delete reference" : `Delete ${items.length} references`,
       danger: true,
       run: async () => {
-        // Release the video before unlinking the file on Windows.
-        if (fromViewer) await closeViewer();
-        const report = await deleteAssets(items.map((asset) => asset.id));
+        const ids = items.map((asset) => asset.id);
+        const addToNotice = fromViewer && deletedInViewer.current;
+        // Deleting a video also deletes the virtual clips cut from it.
+        const stays = (asset: Asset) => !ids.includes(asset.id)
+          && (asset.clipSourceAssetId === null || !ids.includes(asset.clipSourceAssetId));
+        const index = sortedAssets.findIndex((asset) => asset.id === ids[0]);
+        const next = fromViewer
+          ? sortedAssets.slice(index + 1).find(stays) ?? sortedAssets.slice(0, Math.max(0, index)).reverse().find(stays)
+          : undefined;
+        // Moving on or closing releases the video before its file is unlinked on Windows.
+        if (next) {
+          setError(null);
+          setPlaybackFailed(false);
+          setAssets((current) => current.filter(stays));
+          setViewing(next);
+        } else if (fromViewer) {
+          await closeViewer();
+        }
+        let report;
+        try {
+          report = await deleteAssets(ids);
+        } catch (e) {
+          if (next) {
+            await refresh();
+            setViewing((current) => current && items[0]);
+          }
+          throw e;
+        }
         clearSelection();
-        setNotice({
-          imported: 0,
-          duplicates: 0,
-          failed: report.orphanedFiles.map((path) => ({
-            path,
-            reason: "Reference removed, but its stored file could not be deleted.",
-          })),
-          deleted: report.deleted,
-          dismissed: report.dismissed,
-          bytesFreed: report.bytesFreed,
+        deletedInViewer.current = next !== undefined;
+        setNotice((current) => {
+          // The viewer covers the notice, so deletions made in one sitting add up.
+          const earlier = addToNotice && current?.deleted !== undefined ? current : null;
+          return {
+            imported: 0,
+            duplicates: 0,
+            failed: [...(earlier?.failed ?? []), ...report.orphanedFiles.map((path) => ({
+              path,
+              reason: "Reference removed, but its stored file could not be deleted.",
+            }))],
+            deleted: (earlier?.deleted ?? 0) + report.deleted,
+            dismissed: (earlier?.dismissed ?? 0) + report.dismissed,
+            bytesFreed: (earlier?.bytesFreed ?? 0) + report.bytesFreed,
+          };
         });
         await refresh();
         await refreshBoards();
@@ -1945,16 +2002,20 @@ export default function App() {
     && board.name.toLocaleLowerCase().includes(boardPickerQuery.trim().toLocaleLowerCase())) : [];
   const viewerIndex = viewing ? sortedAssets.findIndex((asset) => asset.id === viewing.id) : -1;
   const syncDatesInvalid = Boolean(syncFrom && syncTo && syncFrom > syncTo);
-  const showOpenboard = async (ids: number[]) => {
+  const showOpenboard = (ids: number[]) => {
     if (openboardBusy) return;
     viewerVideo.current?.pause();
     setOpenboardTargets(ids);
-    setOpenboardBusy(true);
     setOpenboardConnection(null);
-    setOpenboardError(null);
+    setOpenboardNewCode(false);
     setOpenboardMessage(null);
+    void checkOpenboard(openboardStatus);
+  };
+  const checkOpenboard = async (check: () => Promise<OpenboardStatus>) => {
+    setOpenboardBusy(true);
+    setOpenboardError(null);
     try {
-      const status = await openboardStatus();
+      const status = await check();
       setOpenboardConnection(status);
       setOpenboardPort(status.port);
       if (status.connected) {
@@ -2047,7 +2108,7 @@ export default function App() {
         </div>
 
         <div className="rail__foot">
-          <button type="button" className="button button--quiet rail__openboard" disabled={openboardBusy} onClick={() => void showOpenboard([])}>
+          <button type="button" className="button button--quiet rail__openboard" disabled={openboardBusy} onClick={() => showOpenboard([])}>
             <Icon name="external" size={16} /> Openboard
           </button>
           <div className="rail__x">
@@ -2229,7 +2290,7 @@ export default function App() {
           onRetry={() => { if (onboarding?.progress.mode === "skipped") void onboardingAction({ type: "skip" }); else void refreshOnboarding(); }}
           onFiles={() => { void pickMedia(); }} onLink={openLinkDialog} onExamples={() => { void tryExamples(); }}
           onBoard={() => { void createGuidedBoard(); }} onView={() => { void openGuidedReference(); }}
-          onX={openConnection} onOpenboard={() => { void showOpenboard([]); }} />
+          onX={openConnection} onOpenboard={() => { showOpenboard([]); }} />
         {searchQuery.trim() && canShowTip("search") && !showDismissed && (
           <FeatureHint tip="search" onDismiss={dismissTip}>Search names, notes, accounts and links. Enter a hex colour such as <kbd>#3d6fb1</kbd> to find a matching palette.</FeatureHint>
         )}
@@ -2679,7 +2740,7 @@ export default function App() {
             <div><dt>Move between references in the library</dt><dd><kbd>←</kbd> <kbd>↑</kbd> <kbd>↓</kbd> <kbd>→</kbd></dd></div>
             <div><dt>Open focused reference</dt><dd><kbd>Space</kbd> or <kbd>Enter</kbd></dd></div>
             <div><dt>Toggle focused reference</dt><dd><kbd>Ctrl</kbd> <kbd>Space</kbd></dd></div>
-            <div><dt>Select all visible references</dt><dd><kbd>Ctrl</kbd> <kbd>A</kbd></dd></div>
+            <div><dt>Select all shown references, with one focused</dt><dd><kbd>Ctrl</kbd> <kbd>A</kbd></dd></div>
             <div><dt>Toggle a reference in the selection</dt><dd><kbd>Ctrl</kbd> + click</dd></div>
             <div><dt>Select a range of references</dt><dd><kbd>Shift</kbd> + click</dd></div>
             <div><dt>Move the focused board up or down</dt><dd><kbd>Alt</kbd> <kbd>↑</kbd> <kbd>↓</kbd></dd></div>
@@ -2709,7 +2770,7 @@ export default function App() {
               {activeBoard && <button type="button" className="popover__option"
                 onClick={() => { close(); void removeSelectionFromBoard(); }}><Icon name="archive" size={16} /> Remove from this board</button>}
               <button type="button" className="popover__option" disabled={openboardBusy}
-                onClick={() => { close(); void showOpenboard([...selected]); }}><Icon name="external" size={16} /> Send to Openboard</button>
+                onClick={() => { close(); showOpenboard([...selected]); }}><Icon name="external" size={16} /> Send to Openboard</button>
               {selectedLinked.length > 0 && <button type="button" className="popover__option" disabled={downloading.size > 0}
                 onClick={() => { close(); void runDownload(selectedLinked); }}>
                 <Icon name="download" size={16} /> {downloading.size > 0 ? "Downloading…" : `Download ${selectedLinked.length}`}
@@ -2724,7 +2785,7 @@ export default function App() {
           <button type="button" className="button button--quiet tray__clear" onClick={clearSelection}>
             Clear
           </button>
-          {canShowTip("selection") && <FeatureHint tip="selection" onDismiss={dismissTip}>Use <kbd>Ctrl</kbd>-click to select separate references and <kbd>Shift</kbd>-click for a range. Add the selection to a board from here.</FeatureHint>}
+          {canShowTip("selection") && <FeatureHint tip="selection" onDismiss={dismissTip}>Use <kbd>Ctrl</kbd>-click to select separate references and <kbd>Shift</kbd>-click for a range. Add the selection to a board from here, or use Copy links to share it.</FeatureHint>}
         </div>
       )}
 
@@ -2753,6 +2814,10 @@ export default function App() {
                   </button>}
                   {viewing.sourceUrl && <button type="button" className="player__source" onClick={() => void copyLinks([viewing], false)}>
                     {linksCopied ? "Link copied" : "Copy link"} <Icon name={linksCopied ? "check" : "copy"} size={13} />
+                  </button>}
+                  {(viewing.state === "local" || viewing.clipSourceAssetId !== null) && <button type="button" className="player__source" title="Open the folder where this file is saved"
+                    onClick={() => { setError(null); void showInFolder(viewing.id).catch((e) => setError(String(e))); }}>
+                    Show in folder <Icon name="folder" size={13} />
                   </button>}
                 </div>
               </div>
@@ -2786,7 +2851,7 @@ export default function App() {
                   </div>
                 ) : viewing.kind === "image" ? (
                   <img className="player__image" src={viewing.state === "local" ? blobUrl(viewing) : thumbUrl(viewing)} alt={viewing.originalName ?? "Reference"} />
-                ) : isPlayableInline(viewing) && !playbackFailed && playbackUrl(viewing, videoQualityUrl) ? (
+                ) : !playbackFailed && playbackUrl(viewing, videoQualityUrl) ? (
                     <video
                       // X links use Burrow's range-aware protocol; other links stream
                       // from their host and local videos play off disk.
@@ -2798,6 +2863,12 @@ export default function App() {
                       autoPlay
                       onLoadedMetadata={(event) => {
                         const video = event.currentTarget;
+                        // Whether a file plays depends on its codecs, not its extension.
+                        // One with an unsupported picture plays its sound without an error.
+                        if (viewing.state !== "linked" && video.videoWidth === 0) {
+                          setPlaybackFailed(true);
+                          return;
+                        }
                         const duration = Number.isFinite(video.duration)
                           ? Math.round(video.duration * 1000)
                           : (viewing.durationMs ?? 0);
@@ -2941,11 +3012,11 @@ export default function App() {
             {!clipOpen && canShowTip(viewing.kind === "video" ? "video" : "viewer") && (
               <FeatureHint tip={viewing.kind === "video" ? "video" : "viewer"} onDismiss={dismissTip}>
                 {viewing.kind === "video" ? <><kbd>W</kbd> / <kbd>E</kbd> step a frame. <kbd>Shift + S</kbd> saves the video frame; Clip keeps a selected range.</>
-                  : <>Use the arrow keys to browse references. Full screen gives you a closer look.</>}
+                  : <>Use the arrow keys to browse references. Copy link and Show in folder are at the top, when a reference has them.</>}
               </FeatureHint>
             )}
             <footer className="player__toolbar">
-              {viewing.kind === "video" && isPlayableInline(viewing) && !playbackFailed &&
+              {viewing.kind === "video" && !playbackFailed &&
                 (!viewing.localPath || viewing.sourceAvailable) && (
                 <div className="player__tools">
                   <span className="player__time" aria-label="Current playhead position">{formatFrameTime(viewerPositionMs)}</span>
@@ -2969,7 +3040,7 @@ export default function App() {
                 </div>
               )}
               <div className="player__tools player__tools--end">
-                <button type="button" className="button button--quiet" disabled={openboardBusy} onClick={() => void showOpenboard([viewing.id])}
+                <button type="button" className="button button--quiet" disabled={openboardBusy} onClick={() => showOpenboard([viewing.id])}
                   title="Add this reference to an Openboard board"><Icon name="external" size={16} /> Openboard</button>
                 {adaptiveVimeo(viewing) && vimeoLevels.length > 0 && (
                   <select className="player__quality" aria-label="Vimeo streaming quality" value={vimeoLevel}
@@ -3004,7 +3075,7 @@ export default function App() {
                 {viewing.localPath && viewing.sourceAvailable && (
                   <button type="button" className="iconButton" disabled={locatingFile} aria-label="Locate original file"
                     title={`Locate original: ${originalPathLabel(viewing.localPath)}`} onClick={() => void locateOriginal(viewing)}>
-                    <Icon name="folder" size={17} />
+                    <Icon name="link" size={17} />
                   </button>
                 )}
                 <button type="button" className="iconButton iconButton--danger" aria-label="Delete reference" title="Delete reference"
@@ -3020,13 +3091,21 @@ export default function App() {
       {openboardTargets !== null && (
         <Modal label={openboardTargets.length ? "Send to Openboard" : "Openboard connection"} onClose={() => setOpenboardTargets(null)}>
           <DialogHeader title={openboardTargets.length ? "Send to Openboard" : "Openboard connection"}
-            description={openboardTargets.length ? `Add ${openboardTargets.length} selected reference${openboardTargets.length === 1 ? "" : "s"} to a board on this computer.` : "Connect once, then send references from the viewer or a selection."}
+            description={openboardTargets.length ? `Add ${openboardTargets.length} selected reference${openboardTargets.length === 1 ? "" : "s"} to a board on this computer.` : "Connect once, then send references from the viewer or a selection, or browse this library inside Openboard."}
             onClose={() => setOpenboardTargets(null)} />
           <div className="dialog__form">
             {!openboardConnection && openboardBusy ? <p className="fieldHint" role="status">Checking Openboard…</p>
-            : !openboardConnection?.connected ? (
+            : openboardConnection?.paired && !openboardConnection.connected && !openboardNewCode ? (
+              <div className="openboardForm">
+                <p className="fieldHint" role="status">{openboardBusy && !openboardConnection.running ? "Opening Openboard…" : openboardConnection.detail}</p>
+                <button type="button" className="button button--primary" data-autofocus disabled={openboardBusy} onClick={() => void checkOpenboard(openOpenboard)}>
+                  {openboardBusy ? "Connecting…" : openboardConnection.running ? "Try again" : "Open Openboard"}
+                </button>
+                <button type="button" className="button button--quiet" disabled={openboardBusy} onClick={() => setOpenboardNewCode(true)}>Connect with a new code</button>
+              </div>
+            ) : !openboardConnection?.connected ? (
               <form className="openboardForm" onSubmit={(event) => { event.preventDefault(); void connectOpenboard(); }}>
-                <p className="fieldHint">{openboardConnection?.detail ?? "Open Openboard, choose Connect Burrow in its sidebar, and generate a connection code."}</p>
+                <p className="fieldHint">{!openboardNewCode && openboardConnection?.detail || "In Openboard, open Tools & settings, choose Connect Burrow, and generate a connection code."}</p>
                 <label className="field"><span>Connection code</span><input value={openboardCode} data-autofocus
                   onChange={(event) => setOpenboardCode(event.target.value)} spellCheck={false} autoComplete="off" maxLength={24}
                   placeholder="Paste the code from Openboard" disabled={openboardBusy} /></label>

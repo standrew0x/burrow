@@ -176,6 +176,7 @@ pub fn resolve(url: &reqwest::Url) -> Result<Resolved> {
         page_url: media.page,
         media_url: media.url,
         title: Some(media.title),
+        posted_at: None,
         thumbnail,
         kind: crate::ingest::MediaKind::Video,
     })
